@@ -1,7 +1,7 @@
 name: astrbot_plugin_qq_official_v2extensions
 display_name: QQ 官方 V2 扩展
 short_desc: 可选的 QQ V2 菜单、工具和面板入口。
-desc: 通过 QQ V2 本体的 qq-extension 服务读取命令目录。当前版本只绑定服务，不注册菜单、群工具或控制页面。
+desc: 通过 QQ V2 本体的 qq-extension 服务提供 v2menu。不注册群工具或控制页面。
 version: v0.1.0
 author: Astrhub
 repo: https://github.com/piexian/astrbot_plugin_qq_official_v2extensions
