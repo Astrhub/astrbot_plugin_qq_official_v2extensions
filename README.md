@@ -1,14 +1,7 @@
-# astrbot-plugin-helloworld
+# astrbot_plugin_qq_official_v2extensions
 
-AstrBot 插件模板 / A template plugin for AstrBot plugin feature
+可选的 QQ 官方 V2 扩展插件。它依赖本体 `astrhub/astrbot_plugin_qq_official_v2adapter`，服务就绪后通过 `qq-events` 绑定本插件，再调用 `qq-extension.command_catalog` 读取命令目录。
 
-> [!NOTE]
-> This repo is just a template of [AstrBot](https://github.com/AstrBotDevs/AstrBot) Plugin.
-> 
-> [AstrBot](https://github.com/AstrBotDevs/AstrBot) is an agentic assistant for both personal and group conversations. It can be deployed across dozens of mainstream instant messaging platforms, including QQ, Telegram, Feishu, DingTalk, Slack, LINE, Discord, Matrix, etc. In addition, it provides a reliable and extensible conversational AI infrastructure for individuals, developers, and teams. Whether you need a personal AI companion, an intelligent customer support agent, an automation assistant, or an enterprise knowledge base, AstrBot enables you to quickly build AI applications directly within your existing messaging workflows.
+当前版本不注册 `v2menu`、群工具或控制页面，也不导入本体的 `v2` 包。本体还没有提供 `qq-extension` 时，插件保持未绑定，不访问本体数据库或网络连接。
 
-# Supports
-
-- [AstrBot Repo](https://github.com/AstrBotDevs/AstrBot)
-- [AstrBot Plugin Development Docs (Chinese)](https://docs.astrbot.app/dev/star/plugin-new.html)
-- [AstrBot Plugin Development Docs (English)](https://docs.astrbot.app/en/dev/star/plugin-new.html)
+读取目录时传入当次事件的 `qq_v2_ref` 和场景。需要会话自己的唤醒前缀或插件开关时，同时传入该事件的 `unified_msg_origin`。插件不保存 `generation` 或 `owner_token`。
