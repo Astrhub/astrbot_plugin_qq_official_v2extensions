@@ -1,31 +1,46 @@
 """v2menu text stays on the two QQ V2 platforms and does not render without the provider."""
 
 import ast
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from main import QQV2Extensions, QQV2Platform, TextMenu, keyboard_query
+from main import QQV2Extensions, QQV2Platform, TextMenu, KeyboardMenu, keyboard_query
 
 
-def event(platform="qq_official_v2", kind="GROUP_AT_MESSAGE_CREATE", ref=None, text="v2menu system", wake=True):
+def event(platform="qq_official_v2", kind="GROUP_AT_MESSAGE_CREATE", ref=None, text="v2menu system", wake=True, reply_ref=None):
+    extras = {}
+    if ref is not None:
+        extras["qq_v2_ref"] = ref
+    if reply_ref is not None:
+        extras["qq_v2_reply_ref"] = reply_ref
     item = SimpleNamespace(
         get_platform_name=lambda: platform,
-        get_extra=lambda key: ref,
+        get_extra=lambda key: extras.get(key),
         get_message_str=lambda: text,
         is_at_or_wake_command=wake,
         message_obj=SimpleNamespace(raw_message={"t": kind}),
         unified_msg_origin="p:GroupMessage:group-one",
         sent=[],
+        stopped=False,
+        call_llm=True,
     )
 
     async def send(message):
         item.sent.append(message)
 
-    item.send = send
-    return item
+    def stop_event():
+        item.stopped = True
 
+    def should_call_llm(call):
+        item.call_llm = call
+
+    item.send = send
+    item.stop_event = stop_event
+    item.should_call_llm = should_call_llm
+    return item
 
 def plugin(token="token", service=None):
     owner = object.__new__(QQV2Extensions)
@@ -35,10 +50,13 @@ def plugin(token="token", service=None):
 
 
 class Service:
-    def __init__(self, result=None, error=None):
+    def __init__(self, result=None, error=None, keyboard_result=None, keyboard_error=None):
         self.calls = []
+        self.keyboard_calls = []
         self.result = {"text": "帮助", "markdown": False} if result is None else result
         self.error = error
+        self.keyboard_result = {"sent": True} if keyboard_result is None else keyboard_result
+        self.keyboard_error = keyboard_error
 
     async def menu_page(self, ref, scene, query, options):
         self.calls.append((ref, scene, query, options))
@@ -46,6 +64,11 @@ class Service:
             raise self.error
         return self.result
 
+    async def send_menu_keyboard(self, ref, scene, query, options):
+        self.keyboard_calls.append((ref, scene, query, options))
+        if self.keyboard_error is not None:
+            raise self.keyboard_error
+        return self.keyboard_result
 
 def test_platform_filter_admits_only_qq_v2():
     assert QQV2Platform().filter(event(), {}) is True
@@ -53,12 +76,22 @@ def test_platform_filter_admits_only_qq_v2():
     assert QQV2Platform().filter(event("aiocqhttp"), {}) is False
     assert QQV2Platform().filter(SimpleNamespace(), {}) is False
     menu = TextMenu()
+    keyboard = KeyboardMenu()
     assert menu.filter(event(text="v2menu"), {}) is True
     assert menu.filter(event(text="v2menu md system"), {}) is True
     assert menu.filter(event(text="v2menu system"), {}) is True
     assert menu.filter(event(text="v2menu kb"), {}) is False
     assert menu.filter(event(text="v2menu kb home 0"), {}) is False
     assert menu.filter(event(text="v2menu kbhome"), {}) is True
+    assert keyboard.filter(event(text="v2menu kb"), {}) is True
+    assert keyboard.filter(event(text="v2menu kb home 0"), {}) is True
+    assert keyboard.filter(event("qq_official_v2_webhook", text="v2menu kb"), {}) is True
+    assert keyboard.filter(event(text="v2menu kbhome"), {}) is False
+    assert keyboard.filter(event(text="v2menu"), {}) is False
+    assert keyboard.filter(event(text="v2menu md system"), {}) is False
+    assert keyboard.filter(event("aiocqhttp", text="v2menu kb"), {}) is False
+    assert keyboard.filter(event(text="v2menu kb", wake=False), {}) is False
+    assert keyboard.filter(event(text="help kb"), {}) is False
     assert keyboard_query("kbhome") is False
     assert menu.filter(event("aiocqhttp", text="v2menu system"), {}) is False
     assert menu.filter(event(text="v2menu system", wake=False), {}) is False
@@ -142,3 +175,125 @@ async def test_menu_sends_service_text_and_retries_plain_after_markdown_refusal(
     assert len(item.sent) == 2
     assert item.sent[1].use_markdown_ is False
     assert item.sent[1].chain[0].text.startswith("键盘/Markdown被明确拒绝或不可用")
+
+
+async def test_keyboard_menu_uses_reply_ref_copy_and_stops_the_event():
+    service = Service()
+    owner = plugin(service=service)
+    reply = {"platform_id": "p", "generation": "current"}
+    item = event(ref={"platform_id": "p"}, reply_ref=reply, text="v2menu kb home 0")
+    await owner.keyboard_menu(item)
+    assert len(service.keyboard_calls) == 1
+    called, scene, query, options = service.keyboard_calls[0]
+    assert called == {**reply, "owner_token": "token"} and "owner_token" not in reply
+    assert item.get_extra("qq_v2_reply_ref") is reply
+    assert item.get_extra("qq_v2_ref") == {"platform_id": "p"}
+    assert scene == "group" and query == "kb home 0"
+    assert options == {"unified_msg_origin": "p:GroupMessage:group-one"}
+    assert service.calls == [] and item.sent == []
+    assert item.stopped is True and item.call_llm is False
+
+
+async def test_keyboard_menu_returns_without_binding_or_reply_ref():
+    service = Service()
+    owner = plugin(token=None, service=service)
+    unbound = event(reply_ref={"platform_id": "p"}, text="v2menu kb")
+    await owner.keyboard_menu(unbound)
+    owner._token = "token"
+    owner.extension = None
+    missing_service = event(reply_ref={"platform_id": "p"}, text="v2menu kb")
+    await owner.keyboard_menu(missing_service)
+    owner.extension = service
+    missing_reply = event(ref={"platform_id": "p"}, text="v2menu kb")
+    await owner.keyboard_menu(missing_reply)
+    bad_scene = event(kind="READY", reply_ref={"platform_id": "p"}, text="v2menu kb")
+    await owner.keyboard_menu(bad_scene)
+    wrong_platform = event("aiocqhttp", reply_ref={"platform_id": "p"}, text="v2menu kb")
+    await owner.keyboard_menu(wrong_platform)
+    unwoken = event(reply_ref={"platform_id": "p"}, text="v2menu kb", wake=False)
+    await owner.keyboard_menu(unwoken)
+    assert service.keyboard_calls == []
+    assert unbound.stopped is False and unbound.call_llm is True
+    assert missing_service.stopped is False and missing_service.call_llm is True
+    assert missing_reply.stopped is False and missing_reply.call_llm is True
+    assert bad_scene.stopped is False and bad_scene.call_llm is True
+    assert wrong_platform.stopped is False and wrong_platform.call_llm is True
+    assert unwoken.stopped is False and unwoken.call_llm is True
+
+
+async def test_keyboard_service_errors_and_invalid_results_are_not_sent_locally():
+    class Remote(Exception):
+        pass
+
+    service = Service(keyboard_error=Remote("upstream"))
+    owner = plugin(service=service)
+    reply = {"platform_id": "p"}
+    item = event(reply_ref=reply, text="v2menu kb")
+    with pytest.raises(Remote, match="upstream"):
+        await owner.keyboard_menu(item)
+    assert len(service.keyboard_calls) == 1
+    assert item.stopped is True and item.call_llm is False and item.sent == []
+    assert "owner_token" not in reply
+
+    service.keyboard_error = None
+    service.keyboard_result = {"sent": False}
+    rejected = event(reply_ref={"platform_id": "p"}, text="v2menu kb")
+    with pytest.raises(RuntimeError, match="not sent"):
+        await owner.keyboard_menu(rejected)
+    assert len(service.keyboard_calls) == 2
+    assert rejected.stopped is True and rejected.call_llm is False and rejected.sent == []
+
+    service.keyboard_result = ["sent"]
+    invalid = event(reply_ref={"platform_id": "p"}, text="v2menu kb")
+    with pytest.raises(RuntimeError, match="not sent"):
+        await owner.keyboard_menu(invalid)
+    assert len(service.keyboard_calls) == 3
+    assert invalid.stopped is True and invalid.call_llm is False and invalid.sent == []
+    assert item.sent == [] and service.calls == []
+
+
+async def test_keyboard_menu_omits_origin_unless_it_is_a_non_empty_string():
+    service = Service()
+    owner = plugin(service=service)
+    missing = event(reply_ref={"platform_id": "p"}, text="v2menu kb")
+    del missing.unified_msg_origin
+    blank = event(reply_ref={"platform_id": "p"}, text="v2menu kb")
+    blank.unified_msg_origin = ""
+    absent = event(reply_ref={"platform_id": "p"}, text="v2menu kb")
+    absent.unified_msg_origin = None
+    await owner.keyboard_menu(missing)
+    await owner.keyboard_menu(blank)
+    await owner.keyboard_menu(absent)
+    assert [call[3] for call in service.keyboard_calls] == [{}, {}, {}]
+    assert len(service.keyboard_calls) == 3
+
+
+async def test_keyboard_service_timeout_is_not_replaced():
+    service = Service(keyboard_error=TimeoutError("upstream"))
+    owner = plugin(service=service)
+    reply = {"platform_id": "p"}
+    item = event(reply_ref=reply, text="v2menu kb")
+    with pytest.raises(TimeoutError, match="upstream"):
+        await owner.keyboard_menu(item)
+    assert len(service.keyboard_calls) == 1
+    assert item.stopped is True and item.call_llm is False and item.sent == []
+    assert "owner_token" not in reply
+
+
+async def test_keyboard_menu_times_out_without_local_send(monkeypatch):
+    monkeypatch.setattr("main.KEYBOARD_SEND_TIMEOUT", 0.01)
+
+    class Hung(Service):
+        async def send_menu_keyboard(self, ref, scene, query, options):
+            self.keyboard_calls.append((ref, scene, query, options))
+            await asyncio.Event().wait()
+
+    service = Hung()
+    owner = plugin(service=service)
+    reply = {"platform_id": "p"}
+    item = event(reply_ref=reply, text="v2menu kb")
+    with pytest.raises(RuntimeError, match="timed out"):
+        await owner.keyboard_menu(item)
+    assert len(service.keyboard_calls) == 1
+    assert item.stopped is True and item.call_llm is False and item.sent == []
+    assert "owner_token" not in reply

@@ -3,6 +3,7 @@
 This plugin does not import the provider package. Group tools and control pages stay unregistered.
 """
 
+import asyncio
 import re
 import secrets
 from typing import Protocol
@@ -64,6 +65,18 @@ class TextMenu(filter.CustomFilter):
         return type(query) is str and not keyboard_query(query)
 
 
+
+class KeyboardMenu(filter.CustomFilter):
+    """Match v2menu kb queries on the two QQ V2 platforms."""
+
+    def filter(self, event, cfg):
+        if not getattr(event, "is_at_or_wake_command", False):
+            return False
+        if not QQV2Platform().filter(event, cfg):
+            return False
+        query = menu_argument(event)
+        return type(query) is str and keyboard_query(query)
+
 def chat_scene(event):
     """Read the QQ scene from the event payload. Unknown events return None."""
     payload = getattr(getattr(event, "message_obj", None), "raw_message", None)
@@ -79,6 +92,7 @@ def markdown_rejected(exc):
 PROVIDER = "astrhub/astrbot_plugin_qq_official_v2adapter"
 NAME = "astrbot_plugin_qq_official_v2extensions"
 OWNER_SERVICE = "extension-owner"
+KEYBOARD_SEND_TIMEOUT = 30
 
 
 @service_contract(OWNER_SERVICE)
@@ -171,6 +185,40 @@ class QQV2Extensions(Star):
         if type(page) is not dict or type(page.get("text")) is not str or type(page.get("markdown")) is not bool:
             raise RuntimeError("QQ menu page is unavailable")
         return page
+
+    @filter.custom_filter(KeyboardMenu, priority=100)
+    async def keyboard_menu(self, event):
+        """发送 QQ V2 的 kb 菜单键盘。"""
+        if not KeyboardMenu().filter(event, None):
+            return
+        scene = chat_scene(event)
+        query = menu_argument(event)
+        ref = event.get_extra("qq_v2_reply_ref") if hasattr(event, "get_extra") else None
+        if (scene is None or type(query) is not str or type(self._token) is not str
+                or type(ref) is not dict or self.extension is None):
+            return
+        event.stop_event()
+        event.should_call_llm(False)
+        owned_ref = {**ref, "owner_token": self._token}
+        options = {}
+        origin = getattr(event, "unified_msg_origin", None)
+        if type(origin) is str and origin:
+            options["unified_msg_origin"] = origin
+        task = asyncio.create_task(
+            self.extension.send_menu_keyboard(owned_ref, scene, query, options))
+        done, _pending = await asyncio.wait({task}, timeout=KEYBOARD_SEND_TIMEOUT)
+        if task not in done:
+            task.cancel()
+
+            def consume(completed):
+                if not completed.cancelled():
+                    completed.exception()
+
+            task.add_done_callback(consume)
+            raise RuntimeError("QQ menu keyboard timed out") from None
+        result = task.result()
+        if type(result) is not dict or result.get("sent") is not True:
+            raise RuntimeError("QQ menu keyboard was not sent")
 
     async def on_services_lost(self):
         """Drop the owner token when either provider service disappears."""
