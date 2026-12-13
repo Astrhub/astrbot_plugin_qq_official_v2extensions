@@ -10,8 +10,10 @@ import pytest
 from astrbot.core.provider.register import llm_tools
 from astrbot.core.star.service_contract import component_requirements
 
-from group_tools import FLAG_TTL, SOURCE_WINDOW, TOOL_NAMES, GroupToolError, GroupTools
-from main import NAME, QQV2Extensions
+from astrbot_plugin_qq_official_v2extensions.group_tools import (
+    FLAG_TTL, SOURCE_WINDOW, TOOL_NAMES, GroupToolError, GroupTools,
+)
+from astrbot_plugin_qq_official_v2extensions.main import NAME, QQV2Extensions
 from test_menu import Service, event as menu_event
 
 
@@ -190,12 +192,25 @@ def reply(now, group="g-1", actor="actor-1", generation="gen-1", platform="bot",
             "source": "sig." + json.dumps(payload, separators=(",", ":"))}
 
 
-def build(role="admin"):
+def build(role="admin", *, writes=False, profiles="group_admin", cache_seconds=None,
+          approval_ttl=None, config=None):
     now = [1_700_000_000]
     native = Native()
     native.roles["actor-1"] = role
     store = MemoryStore()
-    star = SimpleNamespace(_token="token", native=native)
+    if config is None:
+        group_tools = {"member_profile_readers": profiles}
+        if writes:
+            group_tools["write_tools"] = [
+                "mute_members", "kick_members", "change_blacklist", "approve_join_request",
+            ]
+        advanced = {}
+        if cache_seconds is not None:
+            advanced["cache_seconds"] = cache_seconds
+        if approval_ttl is not None:
+            advanced["approval_ttl_seconds"] = approval_ttl
+        config = {"group_tools": group_tools, "advanced": advanced}
+    star = SimpleNamespace(_token="token", native=native, config=config)
     tools = GroupTools(star, store=store, clock=lambda: now[0])
     return tools, native, store, now
 
@@ -274,7 +289,7 @@ async def test_signed_group_source_is_required_and_ref_is_not_read():
 
 
 async def test_reads_use_signed_group_and_drop_private_fields():
-    tools, native, store, now = build(role="member")
+    tools, native, store, now = build(role="member", profiles="everyone")
     item, signed = event(now, kind="GROUP_MESSAGE_CREATE", platform="qq_official_v2_webhook")
     group = await tools.call(item, "get_group")
     member = await tools.call(item, "get_member", member_openid="member-1", refresh=False)
@@ -296,7 +311,7 @@ async def test_reads_use_signed_group_and_drop_private_fields():
 
 
 async def test_group_management_refuses_without_a_verified_owner_or_admin():
-    tools, native, _store, now = build(role="member")
+    tools, native, _store, now = build(role="member", writes=True)
     item, signed = event(now)
     with pytest.raises(GroupToolError, match="administrator"):
         await tools.call(item, "mute_members", member_openids=["member-1"], duration_seconds=60)
@@ -313,7 +328,7 @@ async def test_group_management_refuses_without_a_verified_owner_or_admin():
 
 @pytest.mark.parametrize("role", ["owner", "admin"])
 async def test_writes_are_bound_to_operation_id_and_do_not_replay(role):
-    tools, native, store, now = build(role=role)
+    tools, native, store, now = build(role=role, writes=True)
     item, signed = event(now)
     muted = await tools.call(item, "mute_members", member_openids=["member-2", "member-1"], duration_seconds=0)
     kicked = await tools.call(item, "kick_members", member_openids=["member-1"], blacklist=False)
@@ -344,7 +359,7 @@ async def test_writes_are_bound_to_operation_id_and_do_not_replay(role):
 
 @pytest.mark.parametrize("phase", ["rejected", "partial", "unknown"])
 async def test_terminal_write_results_are_not_sent_again(phase):
-    tools, native, _store, now = build()
+    tools, native, _store, now = build(writes=True)
     item, _reply = event(now)
     native.write_error = NativeError(
         "result_unknown" if phase == "unknown" else phase,
@@ -363,7 +378,7 @@ async def test_terminal_write_results_are_not_sent_again(phase):
 
 
 async def test_not_sent_write_can_be_attempted_again():
-    tools, native, _store, now = build()
+    tools, native, _store, now = build(writes=True)
     item, _reply = event(now)
     native.write_error = NativeError("not_sent", code="not_ready")
     with pytest.raises(NativeError, match="not_ready"):
@@ -374,7 +389,7 @@ async def test_not_sent_write_can_be_attempted_again():
 
 
 async def test_concurrent_same_operation_sends_one_write():
-    tools, native, _store, now = build()
+    tools, native, _store, now = build(writes=True)
     item, _reply = event(now)
     started = asyncio.Event()
     release = asyncio.Event()
@@ -399,7 +414,7 @@ async def test_concurrent_same_operation_sends_one_write():
 
 
 async def test_join_flags_are_one_time_and_isolated():
-    tools, native, store, now = build()
+    tools, native, store, now = build(writes=True)
     item, _reply = event(now)
     listed = await tools.call(item, "list_join_requests", cursor="", limit=20)
     again = await tools.call(item, "list_join_requests")
@@ -432,7 +447,7 @@ async def test_join_flags_are_one_time_and_isolated():
 
 
 async def test_join_strategies_require_host_admin_and_bounds_reject_writes():
-    tools, native, _store, now = build()
+    tools, native, _store, now = build(writes=True)
     item, _reply = event(now, admin=False)
     with pytest.raises(GroupToolError, match="AstrBot administrator"):
         await tools.call(item, "list_join_strategies")
@@ -522,6 +537,7 @@ async def test_real_star_lifecycle_keeps_the_menu_path():
     await owner.terminate()
     assert owner.group_tools._closed is True
     assert memory["qq_group_tools"] == {"operations": {"old": 1}} and memory["other-plugin"] == {"kept": True}
-    with pytest.raises(RuntimeError, match="not bound"):
-        await owner.text_menu(menu_event(ref={"platform_id": "p"}))
+    silent = menu_event(ref={"platform_id": "p"})
+    assert await owner.text_menu(silent) is None
+    assert silent.stopped is False and silent.call_llm is True
     assert len(service.calls) == 1

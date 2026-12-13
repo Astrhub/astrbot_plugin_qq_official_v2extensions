@@ -10,11 +10,12 @@ import json
 import secrets
 import time
 from datetime import UTC, datetime
+from .plugin_config import APPROVAL_TTL_DEFAULT, settings_of
 
 PLATFORMS = ("qq_official_v2", "qq_official_v2_webhook")
 GROUP_EVENTS = {"GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"}
 SOURCE_WINDOW = 3600
-FLAG_TTL = 300
+FLAG_TTL = APPROVAL_TTL_DEFAULT
 MAX_OPERATIONS = 128
 MAX_FLAGS = 256
 MAX_KNOWN_GROUPS = 16
@@ -76,7 +77,8 @@ class GroupTools:
         self._closed = False
         self._operations = {}
         self._flags = {}
-
+        self._flags = {}
+        self._member_cache = {}
     async def close(self):
         """Drop this load's in-memory state and waiters, retaining persisted results."""
         async with self._lock:
@@ -84,6 +86,7 @@ class GroupTools:
             pending = [*self._operations.values(), *self._flags.values()]
             self._operations.clear()
             self._flags.clear()
+            self._member_cache.clear()
 
         disabled = GroupToolError("tool_disabled", "Group tools are unloaded.")
         for future in pending:
@@ -98,6 +101,8 @@ class GroupTools:
             raise GroupToolError("invalid_tool", "No group tool is registered under this name.")
         if "admin" in args or "plugin_id" in args:
             raise GroupToolError("invalid_params", "admin and plugin_id are not tool arguments.")
+        if not settings_of(self._star).allows(name):
+            raise GroupToolError("tool_disabled", "This group tool is turned off.")
         scope = _scope(event, self._clock)
         token = getattr(self._star, "_token", None)
         native = getattr(self._star, "native", None)
@@ -114,18 +119,21 @@ class GroupTools:
             return _group(await native.group_info(ref, scope.group), scope.group)
         if name == "get_member":
             user = _text_id(args["member_openid"], "invalid_id")
-            if type(args.get("refresh", False)) is not bool:
+            refresh = args.get("refresh", False)
+            if type(refresh) is not bool:
                 raise GroupToolError("invalid_refresh", "refresh must be boolean.")
-            member = _member(await native.group_member(ref, scope.group, user), user)
-            await self._remember(scope, [member])
-            return member
+            if user != scope.actor:
+                await self._require_member_profile(native, ref, scope)
+            return await self._cached_member(native, ref, scope, user, refresh)
         if name == "list_members":
+            await self._require_member_profile(native, ref, scope)
             cursor = _cursor(args.get("cursor", ""))
             page = await native.get_group_member_list(ref, scope.group, cursor)
             members, nxt = _member_page(page, cursor)
             await self._remember(scope, members)
             return {"members": members, "next_cursor": nxt, "pagination_done": nxt == ""}
         if name == "find_known_members":
+            await self._require_member_profile(native, ref, scope)
             return await self._find_known(scope, args["query"])
         if name == "list_mutes":
             return _mutes(await native.group_mutes(ref, scope.group))
@@ -210,6 +218,33 @@ class GroupTools:
                 "group_admin_required",
                 "Only a current group owner or administrator may manage this group.",
             )
+
+    async def _require_member_profile(self, native, ref, scope):
+        """Keep other members' profiles with group managers unless config says everyone."""
+        if settings_of(self._star).profile_readers == "everyone":
+            return
+        await self._require_group_admin(native, ref, scope)
+
+    async def _cached_member(self, native, ref, scope, user, refresh):
+        """Return a fresh member, or a get_member cache hit that is still inside the configured TTL."""
+        ttl = settings_of(self._star).cache_seconds
+        key = (scope.platform_id, scope.generation, scope.group, user)
+        if refresh is not True and ttl > 0:
+            cached = self._member_cache.get(key)
+            if cached is not None and cached[0] > self._clock():
+                return dict(cached[1])
+        member = _member(await native.group_member(ref, scope.group, user), user)
+        if ttl > 0:
+            self._member_cache[key] = (self._clock() + ttl, dict(member))
+            expired = [item for item, row in self._member_cache.items() if row[0] <= self._clock()]
+            for item in expired:
+                self._member_cache.pop(item, None)
+            while len(self._member_cache) > 128:
+                self._member_cache.pop(next(iter(self._member_cache)))
+        else:
+            self._member_cache.pop(key, None)
+        await self._remember(scope, [member])
+        return member
 
     async def _mute_body(self, native, ref, group, users, seconds):
         try:
@@ -307,7 +342,7 @@ class GroupTools:
                         "generation": scope.generation,
                         "member_openid": member,
                         "join_request_id": request_id,
-                        "expires": now + FLAG_TTL,
+                        "expires": now + settings_of(self._star).approval_ttl,
                         "state": "pending",
                     }
                 item = {"member_openid": member, "flag": flag}

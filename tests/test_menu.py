@@ -7,7 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from main import QQV2Extensions, QQV2Platform, TextMenu, KeyboardMenu, keyboard_query
+from astrbot_plugin_qq_official_v2extensions.main import (
+    QQV2Extensions, QQV2Platform, TextMenu, KeyboardMenu, keyboard_query,
+)
 
 
 def event(platform="qq_official_v2", kind="GROUP_AT_MESSAGE_CREATE", ref=None, text="v2menu system", wake=True, reply_ref=None):
@@ -122,15 +124,18 @@ async def test_other_platforms_keyboard_and_missing_bindings_do_not_call_the_ser
     assert await owner.text_menu(event(ref={"platform_id": "p"}, wake=False)) is None
     assert service.calls == []
     owner._token = None
-    with pytest.raises(RuntimeError, match="not bound"):
-        await owner.text_menu(event(ref={"platform_id": "p"}))
+    unbound = event(ref={"platform_id": "p"})
+    assert await owner.text_menu(unbound) is None
+    assert unbound.stopped is False and unbound.call_llm is True
     owner._token = "token"
     owner.extension = None
-    with pytest.raises(RuntimeError, match="not bound"):
-        await owner.text_menu(event(ref={"platform_id": "p"}))
+    missing_service = event(ref={"platform_id": "p"})
+    assert await owner.text_menu(missing_service) is None
+    assert missing_service.stopped is False and missing_service.call_llm is True
     owner.extension = service
-    with pytest.raises(RuntimeError, match="not bound"):
-        await owner.text_menu(event(ref=None))
+    missing_ref = event(ref=None)
+    assert await owner.text_menu(missing_ref) is None
+    assert missing_ref.stopped is False and missing_ref.call_llm is True
     with pytest.raises(RuntimeError, match="scene"):
         await owner.text_menu(event(kind="READY", ref={"platform_id": "p"}))
     assert service.calls == []
@@ -280,9 +285,7 @@ async def test_keyboard_service_timeout_is_not_replaced():
     assert "owner_token" not in reply
 
 
-async def test_keyboard_menu_times_out_without_local_send(monkeypatch):
-    monkeypatch.setattr("main.KEYBOARD_SEND_TIMEOUT", 0.01)
-
+async def test_keyboard_menu_times_out_without_local_send():
     class Hung(Service):
         async def send_menu_keyboard(self, ref, scene, query, options):
             self.keyboard_calls.append((ref, scene, query, options))
@@ -290,6 +293,7 @@ async def test_keyboard_menu_times_out_without_local_send(monkeypatch):
 
     service = Hung()
     owner = plugin(service=service)
+    owner.config = {"advanced": {"keyboard_timeout_seconds": 1}}
     reply = {"platform_id": "p"}
     item = event(reply_ref=reply, text="v2menu kb")
     with pytest.raises(RuntimeError, match="timed out"):

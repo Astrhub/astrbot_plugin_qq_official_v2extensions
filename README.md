@@ -1,7 +1,13 @@
-# astrbot_plugin_qq_official_v2extensions
+# QQ 官方 V2 扩展
 
-可选的 QQ 官方 V2 扩展插件。它依赖本体 `astrhub/astrbot_plugin_qq_official_v2adapter` 的 `qq-events`、`qq-extension` 和 `qq-native`。
+在 AstrBot 4.30.4 或更高版本中安装 [QQ 官方 V2 适配器](https://github.com/Astrhub/astrbot_plugin_qq_official_v2adapter)，配置机器人后启用本插件。
 
-`v2menu` 和 `v2menu kb` 在 `qq_official_v2` 与 `qq_official_v2_webhook` 上调用本体菜单服务。插件不持有键盘票据，不导入本体 `v2` 包，不访问本体数据库或连接。
+在 AstrBot 的插件配置中调整以下选项，保存后插件自动重载。
 
-群工具由本插件注册。授权、入群 flag 和操作账本都在扩展内；QQ 读写走 `qq-native` 具名方法。工具只接受这两个平台上的群事件，并用 `qq_v2_reply_ref` 的签名来源绑定操作者和群。宿主管理员看 `event.is_admin()`，群管理还要读到当前操作者的 `owner` 或 `admin`。写操作用扩展生成的 operation id，`rejected`、`unknown` 和 `partial` 只返回已有结果。
+- **聊天菜单**：用 `v2menu` 查看帮助，`v2menu md` 查看 Markdown 帮助，`v2menu kb` 使用消息键盘。关闭 Markdown 后只发纯文本，键盘同时停用。
+- **群工具**：默认开启 9 个查询工具。禁言、移出成员、修改黑名单和审批入群默认关闭，按需勾选。清空一组的勾选即可停用该组。
+- **高级设置**：键盘发送超时默认 30 秒，成员资料默认不缓存，入群审批凭证默认 300 秒内有效。
+
+普通成员默认只能查自己的成员资料。群管理操作需要实时核验群主或管理员身份，并要求机器人拥有对应权限。查询机器人入群策略只限 AstrBot 管理员。审批前先查询入群申请，移出成员和拉黑是两项独立操作。
+
+工具只在当前 QQ V2 群聊中执行。扩展通过 `qq-native` 调用适配器，使用插件 KV 保存操作记录和审批凭证。结果未知或只完成一部分时，请用原操作 ID 查询结果，不要重复提交。
