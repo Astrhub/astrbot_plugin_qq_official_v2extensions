@@ -64,6 +64,18 @@ class TextMenu(filter.CustomFilter):
         return type(query) is str and not keyboard_query(query)
 
 
+
+class KeyboardMenu(filter.CustomFilter):
+    """Match v2menu kb queries on the two QQ V2 platforms."""
+
+    def filter(self, event, cfg):
+        if not getattr(event, "is_at_or_wake_command", False):
+            return False
+        if not QQV2Platform().filter(event, cfg):
+            return False
+        query = menu_argument(event)
+        return type(query) is str and keyboard_query(query)
+
 def chat_scene(event):
     """Read the QQ scene from the event payload. Unknown events return None."""
     payload = getattr(getattr(event, "message_obj", None), "raw_message", None)
@@ -171,6 +183,25 @@ class QQV2Extensions(Star):
         if type(page) is not dict or type(page.get("text")) is not str or type(page.get("markdown")) is not bool:
             raise RuntimeError("QQ menu page is unavailable")
         return page
+
+    @filter.custom_filter(KeyboardMenu, priority=100)
+    async def keyboard_menu(self, event):
+        """发送 QQ V2 的 kb 菜单键盘。"""
+        if not KeyboardMenu().filter(event, None):
+            return
+        scene = chat_scene(event)
+        query = menu_argument(event)
+        ref = event.get_extra("qq_v2_reply_ref") if hasattr(event, "get_extra") else None
+        if (scene is None or type(query) is not str or type(self._token) is not str
+                or type(ref) is not dict or self.extension is None):
+            return
+        event.stop_event()
+        event.should_call_llm(False)
+        owned_ref = {**ref, "owner_token": self._token}
+        result = await self.extension.send_menu_keyboard(
+            owned_ref, scene, query, {"unified_msg_origin": event.unified_msg_origin})
+        if type(result) is not dict or result.get("sent") is not True:
+            raise RuntimeError("QQ menu keyboard was not sent")
 
     async def on_services_lost(self):
         """Drop the owner token when either provider service disappears."""
