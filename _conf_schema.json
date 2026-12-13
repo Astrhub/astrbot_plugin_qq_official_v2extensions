@@ -1,0 +1,159 @@
+{
+  "chat": {
+    "type": "object",
+    "description": "聊天菜单",
+    "hint": "设置 v2menu 的回复格式和按钮。",
+    "items": {
+      "menu_enabled": {
+        "type": "bool",
+        "description": "启用菜单",
+        "default": true,
+        "hint": "关闭后不响应 v2menu。"
+      },
+      "markdown_allowed": {
+        "type": "bool",
+        "description": "允许 Markdown",
+        "default": true,
+        "condition": { "menu_enabled": true },
+        "hint": "关闭后只发纯文本，键盘也会停用。"
+      },
+      "keyboard_allowed": {
+        "type": "bool",
+        "description": "启用菜单键盘",
+        "default": true,
+        "condition": { "menu_enabled": true, "markdown_allowed": true },
+        "hint": "需要 Markdown 和适配器的回调按钮键盘。"
+      }
+    }
+  },
+  "group_tools": {
+    "type": "object",
+    "description": "群工具",
+    "hint": "仅限 QQ V2 群聊。查询和管理操作可分别启用。",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "启用群工具",
+        "default": true,
+        "hint": "关闭后保留勾选项。"
+      },
+      "query_tools": {
+        "type": "list",
+        "description": "查询工具",
+        "condition": { "enabled": true },
+        "default": [
+          "get_group",
+          "get_member",
+          "list_members",
+          "find_known_members",
+          "list_mutes",
+          "list_blacklist",
+          "list_join_requests",
+          "list_join_strategies",
+          "get_operation_status"
+        ],
+        "render_type": "checkbox",
+        "options": [
+          "get_group",
+          "get_member",
+          "list_members",
+          "find_known_members",
+          "list_mutes",
+          "list_blacklist",
+          "list_join_requests",
+          "list_join_strategies",
+          "get_operation_status"
+        ],
+        "labels": [
+          "群信息",
+          "成员资料",
+          "成员列表",
+          "搜索近期成员",
+          "禁言列表",
+          "群黑名单",
+          "入群申请",
+          "入群策略",
+          "操作结果"
+        ],
+        "hint": "按需勾选，留空即关闭全部查询。"
+      },
+      "write_tools": {
+        "type": "list",
+        "description": "群管理操作",
+        "condition": { "enabled": true },
+        "default": [],
+        "render_type": "checkbox",
+        "options": [
+          "mute_members",
+          "kick_members",
+          "change_blacklist",
+          "approve_join_request"
+        ],
+        "labels": [
+          "禁言成员",
+          "移出成员",
+          "修改黑名单",
+          "审批入群"
+        ],
+        "hint": "仅限群主和管理员。请先在适配器中开启“允许管理与撤回写操作”。",
+        "obvious_hint": true
+      },
+      "member_profile_readers": {
+        "type": "string",
+        "description": "谁能查询其他成员的资料",
+        "condition": { "enabled": true },
+        "default": "group_admin",
+        "options": [
+          "group_admin",
+          "everyone"
+        ],
+        "labels": [
+          "仅群主和管理员",
+          "全体群成员"
+        ],
+        "hint": "此设置不影响成员查询自己的资料。"
+      }
+    }
+  },
+  "advanced": {
+    "type": "object",
+    "description": "高级设置",
+    "collapsed": true,
+    "hint": "调整发送超时、资料缓存和审批凭证的有效期。",
+    "items": {
+      "keyboard_timeout_seconds": {
+        "type": "int",
+        "description": "键盘发送超时（秒）",
+        "default": 30,
+        "hint": "超时后停止等待，不重复发送。",
+        "slider": {
+          "min": 1,
+          "max": 120,
+          "step": 1
+        }
+      },
+      "cache_seconds": {
+        "type": "int",
+        "description": "成员资料缓存时间（秒）",
+        "default": 0,
+        "hint": "设为 0 时每次查询 QQ。管理员身份始终实时核验。",
+        "slider": {
+          "min": 0,
+          "max": 3600,
+          "step": 1
+        }
+      },
+      "approval_ttl_seconds": {
+        "type": "int",
+        "description": "审批凭证有效期（秒）",
+        "default": 300,
+        "hint": "凭证过期后，请重新查询待审批的申请。",
+        "slider": {
+          "min": 30,
+          "max": 3600,
+          "step": 10
+        }
+      }
+    }
+  }
+}
