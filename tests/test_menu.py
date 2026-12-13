@@ -301,3 +301,28 @@ async def test_keyboard_menu_times_out_without_local_send():
     assert len(service.keyboard_calls) == 1
     assert item.stopped is True and item.call_llm is False and item.sent == []
     assert "owner_token" not in reply
+
+
+async def test_cancelling_keyboard_handler_cancels_the_inflight_send():
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class Pending(Service):
+        async def send_menu_keyboard(self, ref, scene, query, options):
+            self.keyboard_calls.append((ref, scene, query, options))
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    service = Pending()
+    item = event(reply_ref={"platform_id": "p"}, text="v2menu kb")
+    task = asyncio.create_task(plugin(service=service).keyboard_menu(item))
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(cancelled.wait(), 1)
+    assert item.stopped and not item.call_llm and not item.sent
+    assert len(service.keyboard_calls) == 1

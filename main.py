@@ -92,6 +92,12 @@ def markdown_rejected(exc):
     return getattr(exc, "phase", None) == "rejected" and getattr(exc, "business_code", None) in MARKDOWN_DENIED
 
 
+def _consume_keyboard_result(task):
+    """Retrieve late exceptions when the caller has stopped waiting."""
+    if not task.cancelled():
+        task.exception()
+
+
 PROVIDER = "astrhub/astrbot_plugin_qq_official_v2adapter"
 NAME = "astrbot_plugin_qq_official_v2extensions"
 OWNER_SERVICE = "extension-owner"
@@ -224,16 +230,14 @@ class QQV2Extensions(Star):
             options["unified_msg_origin"] = origin
         task = asyncio.create_task(
             self.extension.send_menu_keyboard(owned_ref, scene, query, options))
-        done, _pending = await asyncio.wait({task}, timeout=settings.keyboard_timeout)
-        if task not in done:
-            task.cancel()
-
-            def consume(completed):
-                if not completed.cancelled():
-                    completed.exception()
-
-            task.add_done_callback(consume)
-            raise RuntimeError("QQ menu keyboard timed out") from None
+        try:
+            done, _ = await asyncio.wait({task}, timeout=settings.keyboard_timeout)
+            if task not in done:
+                raise RuntimeError("QQ menu keyboard timed out")
+        finally:
+            if not task.done():
+                task.cancel()
+            task.add_done_callback(_consume_keyboard_result)
         result = task.result()
         if type(result) is not dict or result.get("sent") is not True:
             raise RuntimeError("QQ menu keyboard was not sent")
@@ -242,7 +246,7 @@ class QQV2Extensions(Star):
         """Return one group tool result as bounded JSON."""
         try:
             enabled_plugins = getattr(event, "plugins_name", None)
-            if enabled_plugins is not None and NAME not in enabled_plugins:
+            if enabled_plugins is not None and enabled_plugins != ["*"] and NAME not in enabled_plugins:
                 raise GroupToolError("tool_disabled", "Plugin disabled for this session.")
             result = await self.group_tools.call(event, name, **args)
         except GroupToolError as exc:

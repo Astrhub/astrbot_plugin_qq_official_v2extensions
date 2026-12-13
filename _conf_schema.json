@@ -22,7 +22,7 @@
         "description": "启用菜单键盘",
         "default": true,
         "condition": { "menu_enabled": true, "markdown_allowed": true },
-        "hint": "v2menu kb 需要 Markdown。"
+        "hint": "需要 Markdown 和适配器的回调按钮键盘。"
       }
     }
   },
@@ -95,7 +95,7 @@
           "修改黑名单",
           "审批入群"
         ],
-        "hint": "勾选后，群主和管理员可通过模型执行对应操作。审批入群还需启用入群申请查询。",
+        "hint": "仅限群主和管理员。请先在适配器中开启“允许管理与撤回写操作”。",
         "obvious_hint": true
       },
       "member_profile_readers": {
