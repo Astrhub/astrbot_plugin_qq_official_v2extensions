@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ from astrbot.core.provider.register import llm_tools
 from astrbot.core.star.service_contract import component_requirements
 
 from astrbot_plugin_qq_official_v2extensions.group_tools import (
-    FLAG_TTL, SOURCE_WINDOW, TOOL_NAMES, GroupToolError, GroupTools,
+    FLAG_TTL, MAX_OPERATIONS, SOURCE_WINDOW, TOOL_NAMES, GroupToolError, GroupTools,
 )
 from astrbot_plugin_qq_official_v2extensions.main import NAME, QQV2Extensions
 from test_menu import Service, event as menu_event
@@ -53,7 +54,6 @@ class NativeError(Exception):
 class MemoryStore:
     def __init__(self):
         self.data = None
-        self.cleared = False
 
     async def load(self):
         if self.data is None:
@@ -63,9 +63,6 @@ class MemoryStore:
     async def save(self, document):
         self.data = json.loads(json.dumps(document))
 
-    async def clear(self):
-        self.data = None
-        self.cleared = True
 
 
 class Native:
@@ -122,7 +119,7 @@ class Native:
     async def get_group_join_requests(self, ref, group, cursor=None, limit=None):
         self._call("get_group_join_requests", ref, (group, cursor, limit))
         return {"list": [
-            {"member_openid": "applicant", "username": "Applicant", "apply_at": "2024-01-01T00:00:00+00:00",
+            {"member_openid": "applicant", "username": "Applicant", "apply_at": "2020-01-01T00:00:00+00:00",
              "apply_source": "self_apply", "join_request_id": "request-1", "auto_approved": None,
              "union_openid": "union-secret"},
             {"member_openid": "done", "join_request_id": "request-2", "auto_approved": True},
@@ -150,6 +147,10 @@ class Native:
         self._call("approve_group_join_request", ref, (group, member, op, request_id, reason, blacklist, operation_id))
         return None
 
+    async def capabilities(self, ref):
+        self._call("capabilities", ref, ())
+        return {"compatibility": "test"}
+
 
 class ToolEvent:
     def __init__(self, reply, platform="qq_official_v2", kind="GROUP_AT_MESSAGE_CREATE", admin=False):
@@ -158,8 +159,13 @@ class ToolEvent:
         self.kind = kind
         self.admin = admin
         self.seen = []
-        self.message_obj = SimpleNamespace(raw_message={"t": kind}, group_id="event-group-not-signed")
-        self.raw_data = {"t": kind}
+        claims = json.loads(reply["source"].split(".", 1)[1])
+        self.platform_id = reply["platform_id"]
+        self.actor = claims["actor"]
+        self.raw_data = {"t": kind, "id": claims["event_id"]}
+        self.message_obj = SimpleNamespace(
+            raw_message=self.raw_data, group_id=claims["route"][1], message_id=claims["message_id"],
+        )
 
     def get_platform_name(self):
         return self.platform
@@ -175,10 +181,14 @@ class ToolEvent:
     def is_admin(self):
         return self.admin
 
-    def __getattr__(self, name):
-        if name in {"unified_msg_origin", "get_sender_id"}:
-            raise AssertionError(name)
-        raise AttributeError(name)
+    def get_sender_id(self):
+        return self.actor
+
+    def get_group_id(self):
+        return self.message_obj.group_id
+
+    def get_platform_id(self):
+        return self.platform_id
 
 
 def reply(now, group="g-1", actor="actor-1", generation="gen-1", platform="bot", message="msg-1",
@@ -260,6 +270,20 @@ def test_plugin_registers_native_and_thirteen_tools_without_provider_imports():
     assert 'get_extra("qq_v2_ref")' not in group_source
     assert "qq_v2_reply_ref" in group_source
     assert "is_admin" not in (ROOT / "main.py").read_text()
+
+
+@pytest.mark.parametrize("change", [
+    {"actor": "actor-2"}, {"group": "g-2"}, {"platform": "bot-2"},
+    {"message": "msg-2"}, {"event_id": "evt-2"},
+])
+async def test_valid_reference_from_a_different_event_is_refused_before_lookup(change):
+    tools, native, _, now = build(writes=True)
+    item, _ = event(now)
+    item.reply = reply(now[0], **change)
+    with pytest.raises(GroupToolError) as refused:
+        await tools.call(item, "kick_members", member_openids=["member-1"])
+    assert refused.value.code == "stale_source"
+    assert native.calls == []
 
 
 async def test_signed_group_source_is_required_and_ref_is_not_read():
@@ -422,6 +446,14 @@ async def test_join_flags_are_one_time_and_isolated():
     assert "join_request_id" not in dumped(listed) and "union_" not in dumped(listed)
     flag = listed["list"][0]["flag"]
     assert flag == again["list"][0]["flag"] and flag != "request-1"
+    other_actor, _reply = event(now, actor="actor-2", message="msg-2")
+    assert (await tools.call(other_actor, "list_join_requests"))["list"] == []
+    assert list(store.data["flags"]) == [flag]
+    other_group, _reply = event(now, group="g-2", message="msg-3")
+    with pytest.raises(GroupToolError, match="unused flag"):
+        await tools.call(other_actor, "approve_join_request", flag=flag, approve=True)
+    with pytest.raises(GroupToolError, match="unused flag"):
+        await tools.call(other_group, "approve_join_request", flag=flag, approve=True)
     approved = await tools.call(item, "approve_join_request", flag=flag, approve=True)
     assert approved["state"] == "succeeded"
     approve_calls = [call for call in native.calls if call[0] == "approve_group_join_request"]
@@ -429,22 +461,118 @@ async def test_join_flags_are_one_time_and_isolated():
     assert approve_calls[0][2][6] == approved["operation_id"]
     with pytest.raises(GroupToolError, match="unused flag"):
         await tools.call(item, "approve_join_request", flag=flag, approve=False, reason="no")
-    assert len([call for call in native.calls if call[0] == "approve_group_join_request"]) == 1
-    other_actor, _reply = event(now, actor="actor-2", message="msg-2")
-    other_listed = await tools.call(other_actor, "list_join_requests")
-    other_flag = other_listed["list"][0]["flag"]
-    assert other_flag != flag
-    with pytest.raises(GroupToolError, match="unused flag"):
-        await tools.call(item, "approve_join_request", flag=other_flag, approve=True)
-    other_group, _reply = event(now, group="g-2", message="msg-3")
-    with pytest.raises(GroupToolError, match="unused flag"):
-        await tools.call(other_group, "approve_join_request", flag=other_flag, approve=True)
     now[0] += FLAG_TTL
-    with pytest.raises(GroupToolError, match="unused flag"):
-        await tools.call(other_actor, "approve_join_request", flag=other_flag, approve=True)
+    assert (await tools.call(item, "list_join_requests"))["list"] == []
+    assert (await tools.call(other_actor, "list_join_requests"))["list"] == []
     assert len([call for call in native.calls if call[0] == "approve_group_join_request"]) == 1
     assert "owner_token" not in dumped(store.data)
 
+
+async def test_generic_exception_after_native_write_retains_unknown():
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now)
+    native.write_error = RuntimeError("socket reset")
+    result = await tools.call(item, "kick_members", member_openids=["member-1"])
+    assert result["state"] == "unknown" and len(writes(native)) == 1
+    native.write_error = RuntimeError("should-not-run")
+    assert await tools.call(item, "kick_members", member_openids=["member-1"]) == result
+    reloaded = GroupTools(tools._star, store=store, clock=lambda: now[0])
+    assert await reloaded.call(item, "kick_members", member_openids=["member-1"]) == result
+    assert len(writes(native)) == 1
+    stored = list(store.data["operations"].values())
+    assert len(stored) == 1 and stored[0]["state"] == "unknown" and stored[0].get("reserved") is not True
+
+    other, _reply = event(now, message="msg-unknown-phase")
+    native.write_error = NativeError("sent", code="ambiguous")
+    ambiguous = await tools.call(other, "kick_members", member_openids=["member-1"])
+    assert ambiguous["state"] == "unknown" and len(writes(native)) == 2
+    native.write_error = RuntimeError("should-not-run")
+    assert (await tools.call(other, "kick_members", member_openids=["member-1"]))["state"] == "unknown"
+    assert (await reloaded.call(other, "kick_members", member_openids=["member-1"]))["state"] == "unknown"
+    assert len(writes(native)) == 2
+
+
+async def test_one_join_flag_blocks_other_actors_and_duplicate_decisions():
+    tools, native, store, now = build(writes=True)
+    actor, _reply = event(now)
+    other, _reply = event(now, actor="actor-2", message="msg-2")
+    listed = await tools.call(actor, "list_join_requests")
+    flag = listed["list"][0]["flag"]
+    assert (await tools.call(actor, "list_join_requests"))["list"][0]["flag"] == flag
+    assert (await tools.call(other, "list_join_requests"))["list"] == []
+    assert list(store.data["flags"]) == [flag]
+    stored = store.data["flags"][flag]
+    cloned = json.loads(json.dumps(stored))
+    cloned["actor"] = "actor-2"
+    store.data["flags"] = {"historical-flag": cloned, flag: stored}
+    assert [row["flag"] for row in (await tools.call(actor, "list_join_requests"))["list"]] == [flag]
+    assert [row["flag"] for row in (await tools.call(other, "list_join_requests"))["list"]] == ["historical-flag"]
+    assert set(store.data["flags"]) == {flag, "historical-flag"}
+    peer = GroupTools(tools._star, store=store, clock=lambda: now[0])
+
+    async def decide(approve):
+        release = asyncio.Event()
+        seen = {"n": 0}
+        original = store.load
+
+        async def load():
+            data = await original()
+            flags = data.get("flags", {}) if type(data) is dict else {}
+            pending = any(type(row) is dict and row.get("state") == "pending" for row in flags.values())
+            if pending and seen["n"] < 2:
+                seen["n"] += 1
+                if seen["n"] == 2:
+                    release.set()
+                else:
+                    await release.wait()
+            return data
+
+        store.load = load
+        kwargs = {"flag": "historical-flag", "approve": approve}
+        if not approve:
+            kwargs["reason"] = "no"
+        try:
+            results = await asyncio.wait_for(asyncio.gather(
+                tools.call(actor, "approve_join_request", flag=flag, approve=True),
+                peer.call(other, "approve_join_request", **kwargs),
+                return_exceptions=True,
+            ), timeout=2)
+        finally:
+            store.load = original
+        approvals = [call for call in native.calls if call[0] == "approve_group_join_request"]
+        assert len(approvals) <= 1 and seen["n"] == 2 and writes(native) == []
+        assert [type(item) for item in results] == [GroupToolError, GroupToolError]
+        assert all("already has a decision" in str(item) for item in results)
+        assert store.data["flags"][flag]["state"] == "pending"
+        assert store.data["flags"]["historical-flag"]["state"] == "pending"
+
+    await decide(False)
+    await decide(True)
+
+
+async def test_join_unknown_is_not_replayed_after_reload():
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now)
+    other, _reply = event(now, actor="actor-2", message="msg-2")
+    listed = await tools.call(item, "list_join_requests")
+    flag = listed["list"][0]["flag"]
+    native.write_error = RuntimeError("lost response")
+    result = await tools.call(item, "approve_join_request", flag=flag, approve=True)
+    assert result["state"] == "unknown"
+    approvals = [call for call in native.calls if call[0] == "approve_group_join_request"]
+    assert len(approvals) == 1
+    native.write_error = None
+    with pytest.raises(GroupToolError, match="unused flag"):
+        await tools.call(item, "approve_join_request", flag=flag, approve=False, reason="no")
+    assert (await tools.call(item, "list_join_requests"))["list"] == []
+    assert (await tools.call(other, "list_join_requests"))["list"] == []
+    reloaded = GroupTools(tools._star, store=store, clock=lambda: now[0])
+    assert (await reloaded.call(item, "list_join_requests"))["list"] == []
+    with pytest.raises(GroupToolError, match="unused flag"):
+        await reloaded.call(item, "approve_join_request", flag=flag, approve=True)
+    assert len([call for call in native.calls if call[0] == "approve_group_join_request"]) == 1
+    assert store.data["flags"][flag]["state"] == "unknown"
+    assert (await reloaded.call(item, "get_operation_status", operation_id=result["operation_id"]))["state"] == "unknown"
 
 async def test_join_strategies_require_host_admin_and_bounds_reject_writes():
     tools, native, _store, now = build(writes=True)
@@ -541,3 +669,266 @@ async def test_real_star_lifecycle_keeps_the_menu_path():
     assert await owner.text_menu(silent) is None
     assert silent.stopped is False and silent.call_llm is True
     assert len(service.calls) == 1
+
+
+async def test_member_identity_cache_and_known_bounds(caplog):
+    tools, native, _store, now = build()
+    item, _reply = event(now)
+
+    async def wrong_member(ref, group, user):
+        native._call("group_member", ref, (group, user))
+        return {"member_openid": "other", "username": "Actor", "member_role": "owner", "bot": False}
+
+    native.group_member = wrong_member
+    with pytest.raises(GroupToolError, match="another identity"):
+        await tools.call(item, "list_mutes")
+    assert writes(native) == []
+
+    tools, native, store, now = build(cache_seconds=30, profiles="everyone")
+    item, _reply = event(now)
+    await tools.call(item, "get_member", member_openid="member-1", refresh=False)
+    await tools.call(item, "get_member", member_openid="member-1", refresh=False)
+    member_reads = [call for call in native.calls if call[0] == "group_member" and call[2][1] == "member-1"]
+    assert len(member_reads) == 1
+    assert [call[0] for call in native.calls].count("capabilities") == 1
+    await tools.call(item, "find_known_members", query="One")
+    assert [call[0] for call in native.calls].count("capabilities") == 2
+
+    async def fail_save(document):
+        raise RuntimeError("disk token member-1")
+
+    store.save = fail_save
+    with caplog.at_level(logging.WARNING, logger="astrbot"):
+        again = await tools.call(item, "get_member", member_openid="member-2", refresh=True)
+    assert again["member_openid"] == "member-2"
+    assert any(
+        "could not be saved" in record.message and "member-1" not in record.message and "token" not in record.message
+        for record in caplog.records
+    )
+
+    tools, native, store, now = build(profiles="everyone")
+    item, _reply = event(now)
+    key = "bot\0gen-1\0g-1\0actor-1"
+    rows = [{"member_openid": f"m-{index:02d}", "username": "kept", "member_role": "member"} for index in range(20)]
+    rows.extend({"member_openid": f"x-{index}", "username": "skip", "member_role": "member"} for index in range(5))
+    store.data = {"operations": {}, "flags": {}, "known": {key: list(rows)}}
+    exact = await tools.call(item, "find_known_members", query="m-")
+    assert len(exact["candidates"]) == 20 and exact["truncated"] is False
+    rows.append({"member_openid": "m-20", "username": "kept", "member_role": "member"})
+    store.data["known"][key] = rows
+    assert (await tools.call(item, "find_known_members", query="m-"))["truncated"] is True
+
+    for index in range(41):
+        await tools.call(item, "get_member", member_openid=f"u{index:02d}", refresh=True)
+    stored = [row["member_openid"] for row in store.data["known"][key]]
+    assert stored[0] == "u01" and stored[-1] == "u40" and len(stored) == 40
+
+
+async def test_prepare_failure_and_downgrade_are_not_marked_sent():
+    tools, native, _store, now = build(writes=True)
+    item, _reply = event(now)
+    original_mutes = native.group_mutes
+
+    async def bad_mutes(ref, group):
+        native._call("group_mutes", ref, (group,))
+        raise NativeError("result_unknown", code="read")
+
+    native.group_mutes = bad_mutes
+    with pytest.raises(GroupToolError) as unavailable:
+        await tools.call(item, "mute_members", member_openids=["member-1"], duration_seconds=60)
+    assert unavailable.value.code == "invalid_management_response"
+    assert writes(native) == []
+    native.group_mutes = original_mutes
+    assert (await tools.call(item, "mute_members", member_openids=["member-1"], duration_seconds=60))["state"] == "succeeded"
+    assert len(writes(native)) == 1
+
+    seen = {"n": 0}
+    original_member = native.group_member
+
+    async def demote(ref, group, user):
+        seen["n"] += 1
+        data = await original_member(ref, group, user)
+        if seen["n"] >= 2:
+            data = dict(data)
+            data["member_role"] = "member"
+        return data
+
+    native.group_member = demote
+    with pytest.raises(GroupToolError, match="administrator"):
+        await tools.call(item, "kick_members", member_openids=["member-1"])
+    assert len(writes(native)) == 1
+    native.group_member = original_member
+    await tools.call(item, "kick_members", member_openids=["member-1"])
+    assert len(writes(native)) == 2
+
+
+async def test_cancel_save_failure_reload_and_close_do_not_replay():
+    tools, native, _store, now = build(writes=True)
+    item, _reply = event(now)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(ref, group, users, *, blacklist=False, operation_id=None):
+        native._call("group_kick", ref, (group, users, blacklist, operation_id))
+        started.set()
+        await release.wait()
+        return {"state": "succeeded", "removed": list(users)}
+
+    native.group_kick = slow
+    task = asyncio.create_task(tools.call(item, "kick_members", member_openids=["member-1"]))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert (await tools.call(item, "kick_members", member_openids=["member-1"]))["state"] == "unknown"
+    assert len(writes(native)) == 1
+
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now)
+    original = store.save
+
+    async def reserve_fails(document):
+        raise RuntimeError("reserve")
+
+    store.save = reserve_fails
+    with pytest.raises(RuntimeError, match="reserve"):
+        await tools.call(item, "kick_members", member_openids=["member-1"])
+    assert writes(native) == []
+    store.save = original
+    assert (await tools.call(item, "kick_members", member_openids=["member-1"]))["state"] == "succeeded"
+    assert len(writes(native)) == 1
+
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now, message="msg-seal")
+    original = store.save
+    seen = {"n": 0}
+
+    async def seal_fails(document):
+        seen["n"] += 1
+        if seen["n"] >= 2:
+            raise RuntimeError("seal")
+        await original(document)
+
+    store.save = seal_fails
+    assert (await tools.call(item, "kick_members", member_openids=["member-1"]))["state"] == "succeeded"
+    assert (await tools.call(item, "kick_members", member_openids=["member-1"]))["state"] == "unknown"
+    assert len(writes(native)) == 1
+
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now, message="msg-reload")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_reload(ref, group, users, *, blacklist=False, operation_id=None):
+        native._call("group_kick", ref, (group, users, blacklist, operation_id))
+        started.set()
+        await release.wait()
+        return {"state": "partial", "removed": list(users)}
+
+    native.group_kick = slow_reload
+    task = asyncio.create_task(tools.call(item, "kick_members", member_openids=["member-1"]))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    reloaded = GroupTools(tools._star, store=store, clock=lambda: now[0])
+    replayed = await asyncio.gather(
+        reloaded.call(item, "kick_members", member_openids=["member-1"]),
+        reloaded.call(item, "kick_members", member_openids=["member-1"]),
+    )
+    assert [row["state"] for row in replayed] == ["unknown", "unknown"]
+    assert len(writes(native)) == 1
+    release.set()
+    finished = await asyncio.wait_for(task, timeout=2)
+    assert finished["state"] == "partial" and len(writes(native)) == 1
+    await reloaded.close()
+
+    tools, native, _store, now = build(writes=True)
+    item, _reply = event(now, message="msg-close")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_close(ref, group, users, *, blacklist=False, operation_id=None):
+        native._call("group_kick", ref, (group, users, blacklist, operation_id))
+        started.set()
+        await release.wait()
+        return {"state": "succeeded", "removed": list(users)}
+
+    native.group_kick = slow_close
+    first = asyncio.create_task(tools.call(item, "kick_members", member_openids=["member-1"]))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    second = asyncio.create_task(tools.call(item, "kick_members", member_openids=["member-1"]))
+    await asyncio.sleep(0.05)
+    closer = asyncio.create_task(tools.close())
+    await asyncio.sleep(0.05)
+    release.set()
+    done = await asyncio.wait_for(asyncio.gather(first, second), timeout=2)
+    await asyncio.wait_for(closer, timeout=2)
+    assert done[0] == done[1] and done[0]["state"] == "succeeded"
+    assert len(writes(native)) == 1
+
+
+async def test_operation_retention_and_join_decision_races():
+    def filled(state, expires):
+        return {
+            f"old-{index}": {
+                "state": state, "tool": "kick_members", "platform_id": "bot", "generation": "gen-1",
+                "actor": "actor-1", "group": "g-1", "expires": expires, "details": {},
+            }
+            for index in range(MAX_OPERATIONS)
+        }
+
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now, message="msg-cap")
+    store.data = {"operations": filled("unknown", now[0] - 10), "flags": {}, "known": {}}
+    with pytest.raises(GroupToolError, match="capacity"):
+        await tools.call(item, "kick_members", member_openids=["member-1"])
+    store.data = {"operations": filled("succeeded", now[0] + SOURCE_WINDOW), "flags": {}, "known": {}}
+    with pytest.raises(GroupToolError, match="capacity"):
+        await tools.call(item, "kick_members", member_openids=["member-1"])
+    assert writes(native) == []
+    store.data = {"operations": filled("succeeded", now[0] - 10), "flags": {}, "known": {}}
+    assert (await tools.call(item, "kick_members", member_openids=["member-1"]))["state"] == "succeeded"
+    assert len(writes(native)) == 1
+
+    tools, native, _store, now = build(writes=True)
+    item, _reply = event(now)
+    listed = await tools.call(item, "list_join_requests")
+    flag = listed["list"][0]["flag"]
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(ref, group, member, op, request_id, reason, blacklist, *, operation_id=None):
+        native._call("approve_group_join_request", ref, (group, member, op, request_id, reason, blacklist, operation_id))
+        started.set()
+        await release.wait()
+        return None
+
+    native.approve_group_join_request = slow
+    first = asyncio.create_task(tools.call(item, "approve_join_request", flag=flag, approve=True))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    with pytest.raises(GroupToolError, match="opposite"):
+        await asyncio.wait_for(
+            tools.call(item, "approve_join_request", flag=flag, approve=False, reason="no"), timeout=1)
+    release.set()
+    assert (await asyncio.wait_for(first, timeout=2))["state"] == "succeeded"
+    assert len([call for call in native.calls if call[0] == "approve_group_join_request"]) == 1
+
+    async def future_page(ref, group, cursor=None, limit=None):
+        native._call("get_group_join_requests", ref, (group, cursor, limit))
+        return {"list": [{
+            "member_openid": "applicant", "join_request_id": "request-9",
+            "apply_at": "2999-01-01T00:00:00+00:00", "apply_source": "nope",
+        }], "next_cursor": ""}
+
+    native.get_group_join_requests = future_page
+    with pytest.raises(GroupToolError, match="application source"):
+        await tools.call(item, "list_join_requests")
+
+    async def future_time(ref, group, cursor=None, limit=None):
+        native._call("get_group_join_requests", ref, (group, cursor, limit))
+        return {"list": [{
+            "member_openid": "applicant", "join_request_id": "request-9",
+            "apply_at": "2999-01-01T00:00:00+00:00", "apply_source": "self_apply",
+        }], "next_cursor": ""}
+
+    native.get_group_join_requests = future_time
+    with pytest.raises(GroupToolError, match="future"):
+        await tools.call(item, "list_join_requests")

@@ -10,6 +10,7 @@ import json
 import secrets
 import time
 from datetime import UTC, datetime
+from astrbot.api import logger
 from .plugin_config import APPROVAL_TTL_DEFAULT, settings_of
 
 PLATFORMS = ("qq_official_v2", "qq_official_v2_webhook")
@@ -33,7 +34,6 @@ WRITE_TOOLS = {"mute_members", "kick_members", "change_blacklist", "approve_join
 TOOL_NAMES = READ_TOOLS | GROUP_TOOLS | ROBOT_TOOLS
 DETAIL_LISTS = ("removed", "failed", "succeeded", "blacklist_failed", "blacklist_succeeded", "user_ids")
 
-
 class GroupToolError(Exception):
     """A refusal produced by this extension before or instead of a QQ write."""
 
@@ -48,6 +48,24 @@ def _retrieve(future):
     if future.cancelled() or not future.done():
         return
     future.exception()
+
+def _make_future():
+    future = asyncio.get_running_loop().create_future()
+    future.add_done_callback(_retrieve)
+    return future
+
+
+def _fulfill(future, *, result=None, error=None):
+    if future.done():
+        return
+    if error is not None:
+        future.set_exception(error)
+    else:
+        future.set_result(result)
+
+
+def _report(kind, exc):
+    logger.warning("%s: %s", kind, type(exc).__name__)
 
 class KvStore:
     """Persist one plain JSON document through the plugin Star KV API."""
@@ -75,21 +93,22 @@ class GroupTools:
         self._clock = clock or time.time
         self._lock = asyncio.Lock()
         self._closed = False
-        self._operations = {}
-        self._flags = {}
-        self._flags = {}
+        self._pending = {}
         self._member_cache = {}
+
     async def close(self):
-        """Drop this load's in-memory state and waiters, retaining persisted results."""
+        """Retain persisted results and let an in-flight write finish its future."""
         async with self._lock:
             self._closed = True
-            pending = [*self._operations.values(), *self._flags.values()]
-            self._operations.clear()
-            self._flags.clear()
+            pending = list(self._pending.values())
+        if pending:
+            await asyncio.wait([asyncio.shield(item) for item in pending])
+        async with self._lock:
+            leftover = [item for item in self._pending.values() if not item.done()]
+            self._pending.clear()
             self._member_cache.clear()
-
         disabled = GroupToolError("tool_disabled", "Group tools are unloaded.")
-        for future in pending:
+        for future in leftover:
             if not future.done():
                 future.set_exception(disabled)
 
@@ -130,10 +149,11 @@ class GroupTools:
             cursor = _cursor(args.get("cursor", ""))
             page = await native.get_group_member_list(ref, scope.group, cursor)
             members, nxt = _member_page(page, cursor)
-            await self._remember(scope, members)
+            await self._keep_known(scope, members)
             return {"members": members, "next_cursor": nxt, "pagination_done": nxt == ""}
         if name == "find_known_members":
             await self._require_member_profile(native, ref, scope)
+            await native.capabilities(ref)
             return await self._find_known(scope, args["query"])
         if name == "list_mutes":
             return _mutes(await native.group_mutes(ref, scope.group))
@@ -158,19 +178,23 @@ class GroupTools:
             return {"strategies": [_strategy(row) for row in rows], "next_cursor": nxt}
         if name == "get_operation_status":
             return await self._status(scope, _text_id(args["operation_id"], "invalid_id"))
+        async def confirm():
+            await self._require_group_admin(native, ref, scope)
+
         if name == "mute_members":
             users = _members(args["member_openids"])
             seconds = args["duration_seconds"]
             if type(seconds) is not int or not 0 <= seconds <= 30 * 86400:
                 raise GroupToolError("invalid_duration", "Group mute duration is 0..2592000 seconds.")
             logical = {"duration_seconds": seconds, "member_openids": users}
+            async def prepare():
+                return await self._mute_body(native, ref, scope.group, users, seconds)
 
-            async def send(operation_id):
-                request = await self._mute_body(native, ref, scope.group, users, seconds)
+            async def send(operation_id, request):
                 return await native.set_group_restrict_chat_setting(
                     ref, scope.group, request, operation_id=operation_id)
 
-            return await self._write(scope, name, logical, send)
+            return await self._write(scope, name, logical, send, prepare=prepare, confirm=confirm)
         if name == "kick_members":
             users = _members(args["member_openids"])
             blacklist = args.get("blacklist", False)
@@ -182,30 +206,28 @@ class GroupTools:
                     "QQ no longer accepts a blacklist choice on group removal; call change_blacklist after the removal.",
                 )
             logical = {"blacklist": False, "member_openids": users}
-
             async def send(operation_id, request=users):
                 return await native.group_kick(ref, scope.group, request, blacklist=False, operation_id=operation_id)
 
-            return await self._write(scope, name, logical, send)
+            return await self._write(scope, name, logical, send, confirm=confirm)
         if name == "change_blacklist":
             users = _members(args["member_openids"])
             op = args["op"]
             if op not in {"add", "del"}:
                 raise GroupToolError("invalid_blacklist", "Choose add or del.")
             logical = {"member_openids": users, "op": op}
-
             async def send(operation_id, request=(op, users)):
                 action, members = request
                 return await native.set_group_member_blacklist(
                     ref, scope.group, action, members, operation_id=operation_id)
 
-            return await self._write(scope, name, logical, send)
+            return await self._write(scope, name, logical, send, confirm=confirm)
         return await self._approve(native, ref, scope, args)
 
     async def _require_group_admin(self, native, ref, scope):
         """Read the signed actor's current role. A failed read sends no write."""
         try:
-            member = await native.group_member(ref, scope.group, scope.actor)
+            payload = await native.group_member(ref, scope.group, scope.actor)
         except GroupToolError:
             raise
         except Exception as exc:
@@ -213,7 +235,8 @@ class GroupTools:
                 "operator_verification_unavailable",
                 "A current QQ group role could not be verified.",
             ) from exc
-        if type(member) is not dict or member.get("member_role") not in {"owner", "admin"}:
+        member = _member(payload, scope.actor)
+        if member["member_role"] not in {"owner", "admin"}:
             raise GroupToolError(
                 "group_admin_required",
                 "Only a current group owner or administrator may manage this group.",
@@ -232,6 +255,7 @@ class GroupTools:
         if refresh is not True and ttl > 0:
             cached = self._member_cache.get(key)
             if cached is not None and cached[0] > self._clock():
+                await native.capabilities(ref)
                 return dict(cached[1])
         member = _member(await native.group_member(ref, scope.group, user), user)
         if ttl > 0:
@@ -243,7 +267,7 @@ class GroupTools:
                 self._member_cache.pop(next(iter(self._member_cache)))
         else:
             self._member_cache.pop(key, None)
-        await self._remember(scope, [member])
+        await self._keep_known(scope, [member])
         return member
 
     async def _mute_body(self, native, ref, group, users, seconds):
@@ -268,6 +292,12 @@ class GroupTools:
             body.append({"member_openid": user, "mute_expire_at": expiry, "op": op})
         return body
 
+    async def _keep_known(self, scope, members):
+        try:
+            await self._remember(scope, members)
+        except Exception as exc:
+            _report("Group member cache could not be saved", exc)
+
     async def _remember(self, scope, members):
         async with self._lock:
             if self._closed:
@@ -280,12 +310,13 @@ class GroupTools:
                 if type(row) is dict and type(row.get("member_openid")) is str
             }
             for member in members:
+                current.pop(member["member_openid"], None)
                 current[member["member_openid"]] = {
                     "member_openid": member["member_openid"],
                     "username": member.get("username", ""),
                     "member_role": member.get("member_role", ""),
                 }
-            document["known"][key] = list(current.values())[:MAX_KNOWN_MEMBERS]
+            document["known"][key] = list(current.values())[-MAX_KNOWN_MEMBERS:]
             if len(document["known"]) > MAX_KNOWN_GROUPS:
                 for extra in list(document["known"]):
                     if extra != key:
@@ -301,6 +332,7 @@ class GroupTools:
             document = _normalize(await self._store.load())
         rows = document["known"].get(_known_key(scope), [])
         found = []
+        truncated = False
         for row in rows:
             if type(row) is not dict:
                 continue
@@ -308,14 +340,15 @@ class GroupTools:
             openid = row.get("member_openid") if type(row.get("member_openid")) is str else ""
             if query not in username and query not in openid:
                 continue
+            if len(found) == KNOWN_RESULTS:
+                truncated = True
+                break
             found.append({
                 "member_openid": openid,
                 "username": username,
                 "member_role": row.get("member_role") if row.get("member_role") in {"member", "admin", "owner"} else "",
             })
-            if len(found) == KNOWN_RESULTS:
-                break
-        return {"candidates": found, "truncated": len(found) == KNOWN_RESULTS and len(rows) > KNOWN_RESULTS}
+        return {"candidates": found, "truncated": truncated}
 
     async def _mint_flags(self, scope, rows):
         listed = []
@@ -326,11 +359,16 @@ class GroupTools:
             _drop_expired(document, self._clock())
             now = int(self._clock())
             for row in rows:
+                if type(row) is not dict:
+                    raise GroupToolError("invalid_management_response", "QQ returned a malformed management record.")
                 if row.get("auto_approved") is not None:
                     continue
                 member = _text_id(row.get("member_openid"), "invalid_management_response")
                 request_id = _text_id(row.get("join_request_id"), "invalid_management_response")
-                flag = _existing_flag(document, scope, member, request_id, now)
+                _checked_application(row, now)
+                flag, may_mint = _flag_slot(document, scope, member, request_id, now)
+                if flag is None and not may_mint:
+                    continue
                 if flag is None:
                     if len(document["flags"]) >= MAX_FLAGS:
                         raise GroupToolError("tool_capacity", "Join flags are at capacity.")
@@ -362,7 +400,8 @@ class GroupTools:
             raise GroupToolError("invalid_approval", "Provide explicit approval and a bounded rejection reason.")
         if approve and (reason or blacklist):
             raise GroupToolError("invalid_approval", "Rejection fields cannot accompany approval.")
-        row, leader, future = await self._claim_flag(scope, flag)
+        decision = {"approve": approve, "blacklist": blacklist, "reason": reason}
+        row, leader, future = await self._claim_flag(scope, flag, decision)
         if not leader:
             return await asyncio.shield(future)
         logical = {"approve": approve, "blacklist": blacklist, "flag": flag, "reason": reason}
@@ -370,20 +409,31 @@ class GroupTools:
         reject_reason = None if approve else reason
         add_blacklist = None if approve else blacklist
 
+        async def confirm():
+            await self._require_group_admin(native, ref, scope)
+
         async def send(operation_id, request=row):
             return await native.approve_group_join_request(
                 ref, scope.group, request["member_openid"], op, request["join_request_id"],
                 reject_reason, add_blacklist, operation_id=operation_id)
 
         try:
-            result = await self._write(scope, "approve_join_request", logical, send)
-        except Exception as exc:
-            await self._finish_flag(flag, future, consumed=_phase(exc) != "not_sent", error=exc)
+            result = await self._write(scope, "approve_join_request", logical, send, confirm=confirm)
+        except asyncio.CancelledError:
+            await self._finish_flag(flag, future, "unknown", error=GroupToolError(
+                "approval_conflict", "The join decision was cancelled before its result was retained."))
             raise
-        await self._finish_flag(flag, future, consumed=True, result=result)
+        except Exception as exc:
+            phase = _phase(exc)
+            outcome = "pending" if phase == "not_sent" else "unknown" if phase == "unknown" else "consumed"
+            await self._finish_flag(flag, future, outcome, error=exc)
+            raise
+        outcome = "unknown" if result.get("state") == "unknown" else "consumed"
+        await self._finish_flag(flag, future, outcome, result=result)
         return result
 
-    async def _claim_flag(self, scope, flag):
+    async def _claim_flag(self, scope, flag, decision):
+        key = ("flag", flag)
         async with self._lock:
             if self._closed:
                 raise GroupToolError("tool_disabled", "Group tools are unloaded.")
@@ -392,34 +442,47 @@ class GroupTools:
             row = document["flags"].get(flag)
             if not _flag_matches(row, scope, self._clock()):
                 raise GroupToolError("request_flag_invalid", "Use an unexpired unused flag for this actor and group.")
-            future = self._flags.get(flag)
+            future = self._pending.get(key)
             if future is not None:
-                return None, False, future
+                if row.get("decision") == decision:
+                    return None, False, future
+                raise GroupToolError(
+                    "approval_conflict", "An opposite join decision cannot reuse an in-flight approval.")
             if row["state"] != "pending":
                 raise GroupToolError("request_flag_invalid", "Use an unexpired unused flag for this actor and group.")
+            if _join_blocked(document, scope, row["member_openid"], row["join_request_id"], flag):
+                raise GroupToolError("approval_conflict", "This join request already has a decision.")
             row["state"] = "inflight"
-            future = asyncio.get_running_loop().create_future()
-            future.add_done_callback(_retrieve)
-            self._flags[flag] = future
-            await self._store.save(document)
+            row["decision"] = decision
+            future = _make_future()
+            self._pending[key] = future
+            try:
+                await self._store.save(document)
+            except Exception:
+                self._pending.pop(key, None)
+                raise
             return dict(row), True, future
 
-    async def _finish_flag(self, flag, future, *, consumed, result=None, error=None):
-        async with self._lock:
-            self._flags.pop(flag, None)
-            if not self._closed:
+    async def _finish_flag(self, flag, future, outcome, *, result=None, error=None):
+        try:
+            async with self._lock:
                 document = _normalize(await self._store.load())
                 row = document["flags"].get(flag)
                 if type(row) is dict and row.get("state") == "inflight":
-                    row["state"] = "consumed" if consumed else "pending"
+                    row["state"] = outcome
+                    if outcome == "pending":
+                        row.pop("decision", None)
                     await self._store.save(document)
-        if not future.done():
-            if error is not None and not consumed:
-                future.set_exception(error)
-            elif result is not None:
+                self._pending.pop(("flag", flag), None)
+        finally:
+            if future.done():
+                return
+            if result is not None:
                 future.set_result(result)
             elif error is not None:
                 future.set_exception(error)
+            else:
+                future.set_exception(GroupToolError("storage_unavailable", "Group tool state could not be saved."))
 
     async def _status(self, scope, operation_id):
         async with self._lock:
@@ -429,59 +492,112 @@ class GroupTools:
             return {"operation_id": operation_id, "state": "not_found"}
         return _compact(operation_id, row)
 
-    async def _write(self, scope, tool, logical, send):
+    async def _write(self, scope, tool, logical, send, *, prepare=None, confirm=None):
         operation_id = _operation_id(scope, tool, logical)
+        key = ("op", operation_id)
         async with self._lock:
             if self._closed:
                 raise GroupToolError("tool_disabled", "Group tools are unloaded.")
-            document = _normalize(await self._store.load())
-            existing = document["operations"].get(operation_id)
-            if type(existing) is dict and existing.get("state") in TERMINAL:
-                if not _operation_visible(existing, scope):
-                    raise GroupToolError("operation_not_found", "No tool operation belongs to this actor and group.")
-                return _compact(operation_id, existing)
-            future = self._operations.get(operation_id)
+            future = self._pending.get(key)
             if future is None:
-                if len(document["operations"]) >= MAX_OPERATIONS:
-                    raise GroupToolError("tool_capacity", "Retained group operations are at capacity.")
-                future = asyncio.get_running_loop().create_future()
-                future.add_done_callback(_retrieve)
-                self._operations[operation_id] = future
+                document = _normalize(await self._store.load())
+                existing = document["operations"].get(operation_id)
+                if _replay_blocked(existing):
+                    if not _operation_visible(existing, scope):
+                        raise GroupToolError("operation_not_found", "No tool operation belongs to this actor and group.")
+                    return _compact(operation_id, existing)
+                future = _make_future()
+                self._pending[key] = future
                 leader = True
             else:
                 leader = False
         if not leader:
             return await asyncio.shield(future)
+        owned = False
         try:
             try:
-                value = await send(operation_id)
+                request = await prepare() if prepare is not None else None
+                if confirm is not None:
+                    await confirm()
+                occupied = await self._reserve(scope, tool, operation_id)
+                if occupied is not None:
+                    _fulfill(future, result=occupied)
+                    return occupied
+                owned = True
+                value = await send(operation_id, request) if prepare is not None else await send(operation_id)
             except asyncio.CancelledError:
-                compact = await self._record(scope, tool, operation_id, "unknown", error_phase="unknown")
-                if not future.done():
-                    future.set_result(compact)
+                if owned:
+                    compact = await self._seal(scope, tool, operation_id, "unknown", error_phase="unknown")
+                    _fulfill(future, result=compact)
+                else:
+                    _fulfill(future, error=GroupToolError(
+                        "not_sent", "The group tool was cancelled before it was sent."))
                 raise
             except Exception as exc:
+                if not owned:
+                    _fulfill(future, error=exc)
+                    raise
                 state = _phase(exc)
                 if state == "not_sent":
-                    if not future.done():
-                        future.set_exception(exc)
+                    try:
+                        await self._release(operation_id)
+                    except Exception as release_error:
+                        _report("Group tool reservation could not be released", release_error)
+                        _fulfill(future, error=release_error)
+                        raise
+                    _fulfill(future, error=exc)
                     raise
-                compact = await self._record(scope, tool, operation_id, state, exc=exc)
-                if not future.done():
-                    future.set_result(compact)
+                compact = await self._seal(scope, tool, operation_id, state, exc=exc)
+                _fulfill(future, result=compact)
                 return compact
-            compact = await self._record(scope, tool, operation_id, "succeeded", value=value)
-            if not future.done():
-                future.set_result(compact)
+            compact = await self._seal(scope, tool, operation_id, _top_state(value), value=value)
+            _fulfill(future, result=compact)
             return compact
         finally:
             async with self._lock:
-                if self._operations.get(operation_id) is future:
-                    self._operations.pop(operation_id, None)
-                if not future.done():
-                    future.set_exception(GroupToolError("storage_unavailable", "Group tool state could not be saved."))
+                if self._pending.get(key) is future:
+                    self._pending.pop(key, None)
+            if not future.done():
+                future.set_exception(GroupToolError(
+                    "storage_unavailable", "Group tool state could not be saved."))
 
-    async def _record(self, scope, tool, operation_id, state, *, value=None, exc=None, error_phase=None):
+    async def _reserve(self, scope, tool, operation_id):
+        record = {
+            "state": "unknown",
+            "reserved": True,
+            "tool": tool,
+            "platform_id": scope.platform_id,
+            "generation": scope.generation,
+            "actor": scope.actor,
+            "group": scope.group,
+            "expires": scope.retain_until,
+            "details": {},
+        }
+        async with self._lock:
+            if self._closed:
+                raise GroupToolError("tool_disabled", "Group tools are unloaded.")
+            document = _normalize(await self._store.load())
+            current = document["operations"].get(operation_id)
+            if type(current) is dict and current.get("reserved") is not True and current.get("state") in TERMINAL:
+                return _compact(operation_id, current)
+            if type(current) is dict and current.get("reserved") is True:
+                return _compact(operation_id, current)
+            _recycle(document, self._clock())
+            if len(document["operations"]) >= MAX_OPERATIONS:
+                raise GroupToolError("tool_capacity", "Retained group operations are at capacity.")
+            document["operations"][operation_id] = record
+            await self._store.save(document)
+        return None
+
+    async def _release(self, operation_id):
+        async with self._lock:
+            document = _normalize(await self._store.load())
+            row = document["operations"].get(operation_id)
+            if type(row) is dict and row.get("reserved") is True:
+                document["operations"].pop(operation_id, None)
+                await self._store.save(document)
+
+    async def _seal(self, scope, tool, operation_id, state, *, value=None, exc=None, error_phase=None):
         details = _success_details(value) if exc is None else _error_details(exc)
         error = None if exc is None else _error_view(exc, error_phase or state)
         record = {
@@ -491,27 +607,30 @@ class GroupTools:
             "generation": scope.generation,
             "actor": scope.actor,
             "group": scope.group,
+            "expires": scope.retain_until,
             "details": details,
         }
         if error is not None:
             record["error"] = error
-        async with self._lock:
-            if self._closed:
-                return _compact(operation_id, record)
-            document = _normalize(await self._store.load())
-            current = document["operations"].get(operation_id)
-            if not (type(current) is dict and current.get("state") in TERMINAL):
+        compact = _compact(operation_id, record)
+        try:
+            async with self._lock:
+                document = _normalize(await self._store.load())
+                current = document["operations"].get(operation_id)
+                if (type(current) is dict and current.get("reserved") is not True
+                        and current.get("state") in TERMINAL):
+                    return _compact(operation_id, current)
                 document["operations"][operation_id] = record
                 await self._store.save(document)
-            else:
-                record = current
-        return _compact(operation_id, record)
+        except Exception as save_error:
+            _report("Group tool result could not be saved", save_error)
+        return compact
 
 
 class Scope:
     """Actor, group and generation copied from a signed reply ref."""
 
-    def __init__(self, platform_id, generation, group, actor, message_id, event_id, source):
+    def __init__(self, platform_id, generation, group, actor, message_id, event_id, source, retain_until):
         self.platform_id = platform_id
         self.generation = generation
         self.group = group
@@ -519,6 +638,7 @@ class Scope:
         self.message_id = message_id
         self.event_id = event_id
         self.source = source
+        self.retain_until = retain_until
 
     def ref(self, token):
         return {
@@ -549,12 +669,12 @@ def _scope(event, clock):
         raise GroupToolError("stale_source", "The QQ reply source is incomplete.")
     try:
         payload = json.loads(source.split(".", 1)[1])
-    except (UnicodeError, json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):
         raise GroupToolError("stale_source", "The QQ reply source is incomplete.") from None
     if type(payload) is not dict:
         raise GroupToolError("stale_source", "The QQ reply source is incomplete.")
     route = payload.get("route")
-    if type(route) is not list or len(route) < 2 or route[0] != "group":
+    if type(route) is not list or len(route) != 3 or route[0] != "group":
         raise GroupToolError("tool_scope_unavailable", "A live QQ V2 group chat is required.")
     group = _text_id(route[1], "stale_source")
     actor = _text_id(payload.get("actor"), "stale_source")
@@ -562,16 +682,25 @@ def _scope(event, clock):
     if type(message_id) is not str:
         raise GroupToolError("tool_scope_unavailable", "A signed group message source is required.")
     message_id = _text_id(message_id, "stale_source")
+    if (platform_id != event.get_platform_id() or group != event.get_group_id()
+            or actor != event.get_sender_id() or message_id != event.message_obj.message_id
+            or route[2] not in (None, actor)):
+        raise GroupToolError("stale_source", "The reply source does not match the current message.")
     event_id = payload.get("event_id")
     if event_id is not None:
         event_id = _text_id(event_id, "stale_source")
+    if event_id != event.message_obj.raw_message.get("id"):
+        raise GroupToolError("stale_source", "The reply source does not match the current event.")
     sent = payload.get("sent_at")
     received = payload.get("received_at")
-    if type(sent) not in {int, float} or type(received) not in {int, float} or isinstance(sent, bool) or isinstance(received, bool):
+    if type(sent) not in (int, float) or type(received) not in (int, float):
         raise GroupToolError("stale_source", "The QQ reply source is incomplete.")
     if min(sent, received) + SOURCE_WINDOW <= clock():
         raise GroupToolError("tool_source_expired", "A historical event cannot initiate a new group tool call.")
-    return Scope(platform_id, generation, group, actor, message_id, "" if event_id is None else event_id, source)
+    return Scope(
+        platform_id, generation, group, actor, message_id,
+        "" if event_id is None else event_id, source, min(sent, received) + SOURCE_WINDOW,
+    )
 
 
 def _event_type(event):
@@ -630,9 +759,11 @@ def _phase(exc):
         return "partial"
     if phase == "rejected":
         return "rejected"
+    if phase == "not_sent":
+        return "not_sent"
     if phase in {"unknown", "result_unknown"}:
         return "unknown"
-    return "not_sent"
+    return "unknown"
 
 
 def _text_id(value, code):
@@ -750,14 +881,6 @@ def _known_key(scope):
     return "\0".join((scope.platform_id, scope.generation, scope.group, scope.actor))
 
 
-def _existing_flag(document, scope, member, request_id, now):
-    for flag, row in document["flags"].items():
-        if (type(row) is dict and row.get("state") == "pending" and row.get("expires", 0) > now
-                and row.get("actor") == scope.actor and row.get("group") == scope.group
-                and row.get("platform_id") == scope.platform_id and row.get("generation") == scope.generation
-                and row.get("member_openid") == member and row.get("join_request_id") == request_id):
-            return flag
-    return None
 
 
 def _flag_matches(row, scope, now):
@@ -768,6 +891,98 @@ def _flag_matches(row, scope, now):
     return (row.get("actor") == scope.actor and row.get("group") == scope.group
             and row.get("platform_id") == scope.platform_id and row.get("generation") == scope.generation
             and type(row.get("member_openid")) is str and type(row.get("join_request_id")) is str)
+
+
+def _top_state(value):
+    if type(value) is dict and value.get("state") in {"partial", "unknown"}:
+        return value["state"]
+    return "succeeded"
+
+
+def _replay_blocked(row):
+    if type(row) is not dict:
+        return False
+    if row.get("reserved") is True:
+        return True
+    return row.get("state") in TERMINAL
+
+
+def _recycle(document, now):
+    if len(document["operations"]) < MAX_OPERATIONS:
+        return
+    for operation_id in list(document["operations"]):
+        if len(document["operations"]) < MAX_OPERATIONS:
+            return
+        if _spent(document["operations"][operation_id], now):
+            document["operations"].pop(operation_id, None)
+
+
+def _spent(row, now):
+    if type(row) is not dict or row.get("reserved") is True:
+        return False
+    if row.get("state") not in {"succeeded", "rejected", "partial"}:
+        return False
+    expires = row.get("expires")
+    return type(expires) in {int, float} and expires <= now
+
+
+def _timestamp(value):
+    if type(value) is not str:
+        raise GroupToolError("invalid_management_response", "A real timezone-aware timestamp is required.")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError
+        return parsed.timestamp()
+    except (ValueError, OverflowError):
+        raise GroupToolError(
+            "invalid_management_response", "A real timezone-aware timestamp is required.") from None
+
+
+def _checked_application(row, now):
+    if row.get("apply_source") not in {"self_apply", "invited"}:
+        raise GroupToolError("invalid_management_response", "QQ returned an invalid application source.")
+    if _timestamp(row.get("apply_at")) > now + 30:
+        raise GroupToolError("invalid_management_response", "QQ returned an application timestamp in the future.")
+    if row.get("username") is not None and type(row.get("username")) is not str:
+        raise GroupToolError("invalid_management_response", "QQ returned an invalid management field.")
+
+
+def _same_join(row, scope, member, request_id):
+    return (type(row) is dict and row.get("platform_id") == scope.platform_id
+            and row.get("generation") == scope.generation and row.get("group") == scope.group
+            and row.get("member_openid") == member and row.get("join_request_id") == request_id)
+
+
+def _flag_slot(document, scope, member, request_id, now):
+    reusable = None
+    foreign_pending = False
+    for flag, row in document["flags"].items():
+        if not _same_join(row, scope, member, request_id):
+            continue
+        if row.get("state") in {"inflight", "consumed", "unknown"}:
+            return None, False
+        expires = row.get("expires")
+        if row.get("state") != "pending" or type(expires) not in {int, float} or expires <= now:
+            continue
+        if row.get("actor") == scope.actor:
+            reusable = flag
+        else:
+            foreign_pending = True
+    if reusable is not None:
+        return reusable, False
+    if foreign_pending:
+        return None, False
+    return None, True
+
+
+def _join_blocked(document, scope, member, request_id, flag):
+    for other, row in document["flags"].items():
+        if other == flag or not _same_join(row, scope, member, request_id):
+            continue
+        if row.get("state") in {"pending", "inflight", "consumed", "unknown"}:
+            return True
+    return False
 
 
 def _operation_visible(row, scope):
@@ -791,7 +1006,7 @@ def _success_details(value):
     details = {"state": "succeeded"}
     if type(value) is not dict:
         return details
-    if type(value.get("state")) is str and value["state"] in {"succeeded", "partial"}:
+    if type(value.get("state")) is str and value["state"] in {"succeeded", "partial", "unknown"}:
         details["state"] = value["state"]
     for key in DETAIL_LISTS:
         item = value.get(key)
@@ -839,10 +1054,16 @@ def _normalize(raw):
 
 
 def _drop_expired(document, now):
-    document["flags"] = {
-        flag: row for flag, row in document["flags"].items()
-        if type(row) is dict and type(row.get("expires")) is int and row["expires"] > now
-    }
+    kept = {}
+    for flag, row in document["flags"].items():
+        if type(row) is not dict:
+            continue
+        state = row.get("state")
+        expires = row.get("expires")
+        expired = type(expires) not in {int, float} or expires <= now
+        if state in {"inflight", "consumed", "unknown"} or not expired:
+            kept[flag] = row
+    document["flags"] = kept
 
 
 def _plain(value):
