@@ -3,6 +3,7 @@
 This plugin does not import the provider package. Group tools and control pages stay unregistered.
 """
 
+import asyncio
 import re
 import secrets
 from typing import Protocol
@@ -91,6 +92,7 @@ def markdown_rejected(exc):
 PROVIDER = "astrhub/astrbot_plugin_qq_official_v2adapter"
 NAME = "astrbot_plugin_qq_official_v2extensions"
 OWNER_SERVICE = "extension-owner"
+KEYBOARD_SEND_TIMEOUT = 30
 
 
 @service_contract(OWNER_SERVICE)
@@ -198,8 +200,23 @@ class QQV2Extensions(Star):
         event.stop_event()
         event.should_call_llm(False)
         owned_ref = {**ref, "owner_token": self._token}
-        result = await self.extension.send_menu_keyboard(
-            owned_ref, scene, query, {"unified_msg_origin": event.unified_msg_origin})
+        options = {}
+        origin = getattr(event, "unified_msg_origin", None)
+        if type(origin) is str and origin:
+            options["unified_msg_origin"] = origin
+        task = asyncio.create_task(
+            self.extension.send_menu_keyboard(owned_ref, scene, query, options))
+        done, _pending = await asyncio.wait({task}, timeout=KEYBOARD_SEND_TIMEOUT)
+        if task not in done:
+            task.cancel()
+
+            def consume(completed):
+                if not completed.cancelled():
+                    completed.exception()
+
+            task.add_done_callback(consume)
+            raise RuntimeError("QQ menu keyboard timed out") from None
+        result = task.result()
         if type(result) is not dict or result.get("sent") is not True:
             raise RuntimeError("QQ menu keyboard was not sent")
 
