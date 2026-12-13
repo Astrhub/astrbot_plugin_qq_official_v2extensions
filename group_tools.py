@@ -21,6 +21,7 @@ MAX_OPERATIONS = 128
 MAX_FLAGS = 256
 MAX_KNOWN_GROUPS = 16
 MAX_KNOWN_MEMBERS = 40
+MAX_TEXT_FIELD = 256
 KNOWN_RESULTS = 20
 STORE_KEY = "qq_group_tools"
 TERMINAL = {"succeeded", "rejected", "partial", "unknown"}
@@ -313,7 +314,7 @@ class GroupTools:
                 current.pop(member["member_openid"], None)
                 current[member["member_openid"]] = {
                     "member_openid": member["member_openid"],
-                    "username": member.get("username", ""),
+                    "username": _untrusted_text(member.get("username", "")),
                     "member_role": member.get("member_role", ""),
                 }
             document["known"][key] = list(current.values())[-MAX_KNOWN_MEMBERS:]
@@ -336,7 +337,7 @@ class GroupTools:
         for row in rows:
             if type(row) is not dict:
                 continue
-            username = row.get("username") if type(row.get("username")) is str else ""
+            username = _untrusted_text(row.get("username")) if type(row.get("username")) is str else ""
             openid = row.get("member_openid") if type(row.get("member_openid")) is str else ""
             if query not in username and query not in openid:
                 continue
@@ -370,6 +371,7 @@ class GroupTools:
                 if flag is None and not may_mint:
                     continue
                 if flag is None:
+                    _recycle_flags(document, now)
                     if len(document["flags"]) >= MAX_FLAGS:
                         raise GroupToolError("tool_capacity", "Join flags are at capacity.")
                     flag = secrets.token_urlsafe(18)
@@ -386,7 +388,7 @@ class GroupTools:
                 item = {"member_openid": member, "flag": flag}
                 for field in ("username", "apply_at", "apply_source"):
                     if type(row.get(field)) is str:
-                        item[field] = row[field]
+                        item[field] = _untrusted_text(row[field]) if field == "username" else row[field]
                 listed.append(item)
             await self._store.save(document)
         return listed
@@ -412,7 +414,11 @@ class GroupTools:
         async def confirm():
             await self._require_group_admin(native, ref, scope)
 
+        dispatched = False
+
         async def send(operation_id, request=row):
+            nonlocal dispatched
+            dispatched = True
             return await native.approve_group_join_request(
                 ref, scope.group, request["member_openid"], op, request["join_request_id"],
                 reject_reason, add_blacklist, operation_id=operation_id)
@@ -420,11 +426,14 @@ class GroupTools:
         try:
             result = await self._write(scope, "approve_join_request", logical, send, confirm=confirm)
         except asyncio.CancelledError:
-            await self._finish_flag(flag, future, "unknown", error=GroupToolError(
-                "approval_conflict", "The join decision was cancelled before its result was retained."))
+            outcome = "unknown" if dispatched else "pending"
+            await self._finish_flag(flag, future, outcome, error=GroupToolError(
+                "approval_conflict" if dispatched else "not_sent",
+                "The join decision was cancelled before its result was retained." if dispatched
+                else "The join decision was cancelled before it was sent."))
             raise
         except Exception as exc:
-            phase = _phase(exc)
+            phase = "not_sent" if not dispatched else _phase(exc)
             outcome = "pending" if phase == "not_sent" else "unknown" if phase == "unknown" else "consumed"
             await self._finish_flag(flag, future, outcome, error=exc)
             raise
@@ -466,14 +475,19 @@ class GroupTools:
     async def _finish_flag(self, flag, future, outcome, *, result=None, error=None):
         try:
             async with self._lock:
-                document = _normalize(await self._store.load())
-                row = document["flags"].get(flag)
-                if type(row) is dict and row.get("state") == "inflight":
-                    row["state"] = outcome
-                    if outcome == "pending":
-                        row.pop("decision", None)
-                    await self._store.save(document)
-                self._pending.pop(("flag", flag), None)
+                try:
+                    document = _normalize(await self._store.load())
+                    row = document["flags"].get(flag)
+                    if type(row) is dict and row.get("state") == "inflight":
+                        row["state"] = outcome
+                        if outcome == "pending":
+                            row.pop("decision", None)
+                        await self._store.save(document)
+                except Exception as save_error:
+                    _report("Group join flag state could not be saved", save_error)
+                finally:
+                    if self._pending.get(("flag", flag)) is future:
+                        self._pending.pop(("flag", flag), None)
         finally:
             if future.done():
                 return
@@ -793,6 +807,17 @@ def _limit(value):
     return value
 
 
+def _untrusted_text(value, limit=MAX_TEXT_FIELD):
+    if type(value) is not str:
+        return ""
+    cleaned = "".join(
+        " " if ch in "\r\n\t" else ch
+        for ch in value
+        if ch in "\r\n\t" or (ord(ch) >= 32 and ord(ch) != 127)
+    )
+    return cleaned[:limit]
+
+
 def _group(data, group):
     if (type(data) is not dict or data.get("group_openid") != group or type(data.get("group_name")) is not str
             or type(data.get("group_member_num")) is not int or isinstance(data.get("group_member_num"), bool)
@@ -800,7 +825,7 @@ def _group(data, group):
         raise GroupToolError("invalid_management_response", "QQ group identity differs from the signed group.")
     return {
         "group_openid": data["group_openid"],
-        "group_name": data["group_name"],
+        "group_name": _untrusted_text(data["group_name"]),
         "group_member_num": data["group_member_num"],
     }
 
@@ -814,7 +839,7 @@ def _member(data, expected=None):
         raise GroupToolError("invalid_management_response", "QQ member response belongs to another identity.")
     return {
         "member_openid": data["member_openid"],
-        "username": data["username"],
+        "username": _untrusted_text(data["username"]),
         "member_role": data["member_role"],
         "bot": data["bot"],
     }
@@ -841,7 +866,7 @@ def _blacklist_user(row):
     item = {"member_openid": user}
     for field in ("username", "banned_at"):
         if type(row.get(field)) is str:
-            item[field] = row[field]
+            item[field] = _untrusted_text(row[field]) if field == "username" else row[field]
     if type(row.get("bot")) is bool:
         item["bot"] = row["bot"]
     return item
@@ -852,7 +877,7 @@ def _strategy(row):
     item = {"strategy_id": strategy_id}
     for field in ("remark", "is_enable"):
         if type(row.get(field)) is str:
-            item[field] = row[field]
+            item[field] = _untrusted_text(row[field]) if field == "remark" else row[field]
     return item
 
 
@@ -867,7 +892,7 @@ def _mutes(data):
         item = {"member_openid": row["member_openid"]}
         for field in ("username", "mute_expire_at"):
             if type(row.get(field)) is str:
-                item[field] = row[field]
+                item[field] = _untrusted_text(row[field]) if field == "username" else row[field]
         members.append(item)
     mode = data.get("global_rule")
     return {
@@ -1064,6 +1089,19 @@ def _drop_expired(document, now):
         if state in {"inflight", "consumed", "unknown"} or not expired:
             kept[flag] = row
     document["flags"] = kept
+
+
+def _recycle_flags(document, now):
+    if len(document["flags"]) < MAX_FLAGS:
+        return
+    for flag in list(document["flags"]):
+        if len(document["flags"]) < MAX_FLAGS:
+            return
+        row = document["flags"][flag]
+        expires = row.get("expires") if type(row) is dict else None
+        if (type(row) is dict and row.get("state") == "consumed"
+                and type(expires) in {int, float} and expires <= now):
+            document["flags"].pop(flag, None)
 
 
 def _plain(value):

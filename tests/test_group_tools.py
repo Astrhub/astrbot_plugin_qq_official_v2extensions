@@ -12,7 +12,7 @@ from astrbot.core.provider.register import llm_tools
 from astrbot.core.star.service_contract import component_requirements
 
 from astrbot_plugin_qq_official_v2extensions.group_tools import (
-    FLAG_TTL, MAX_OPERATIONS, SOURCE_WINDOW, TOOL_NAMES, GroupToolError, GroupTools,
+    FLAG_TTL, MAX_FLAGS, MAX_OPERATIONS, MAX_TEXT_FIELD, SOURCE_WINDOW, TOOL_NAMES, GroupToolError, GroupTools,
 )
 from astrbot_plugin_qq_official_v2extensions.main import NAME, QQV2Extensions
 from test_menu import Service, event as menu_event
@@ -932,3 +932,259 @@ async def test_operation_retention_and_join_decision_races():
     native.get_group_join_requests = future_time
     with pytest.raises(GroupToolError, match="future"):
         await tools.call(item, "list_join_requests")
+
+
+async def test_untrusted_qq_text_fields_strip_control_chars_and_bound_length():
+    tools, native, store, now = build()
+    item, _reply = event(now, admin=True)
+    dirty = "群名\r\n\t\x00\x7f" + ("x" * 300)
+
+    async def dirty_group_info(ref, group):
+        native._call("group_info", ref, (group,))
+        return {"group_openid": group, "group_name": dirty, "group_member_num": 5}
+
+    async def dirty_group_member(ref, group, user):
+        native._call("group_member", ref, (group, user))
+        return {
+            "member_openid": user,
+            "username": dirty if user != "actor-1" else "Actor",
+            "member_role": "admin" if user == "actor-1" else "member",
+            "bot": False,
+        }
+
+    async def dirty_member_list(ref, group, cursor=""):
+        native._call("get_group_member_list", ref, (group, cursor))
+        return {
+            "members": [{"member_openid": "member-1", "username": dirty, "member_role": "member", "bot": False}],
+            "next_cursor": "",
+        }
+
+    async def dirty_mutes(ref, group):
+        native._call("group_mutes", ref, (group,))
+        return {
+            "members": [{"member_openid": "member-1", "username": dirty, "mute_expire_at": "soon"}],
+            "global_rule": {"mode": "none"},
+        }
+
+    async def dirty_blacklist(ref, group, cursor=None, limit=None):
+        native._call("get_group_member_blacklist", ref, (group, cursor, limit))
+        return {
+            "users": [{"member_openid": "member-1", "username": dirty, "banned_at": "yesterday", "bot": False}],
+            "next_cursor": "",
+        }
+
+    async def dirty_join_requests(ref, group, cursor=None, limit=None):
+        native._call("get_group_join_requests", ref, (group, cursor, limit))
+        return {
+            "list": [{
+                "member_openid": "applicant", "username": dirty, "apply_at": "2020-01-01T00:00:00+00:00",
+                "apply_source": "self_apply", "join_request_id": "request-1", "auto_approved": None,
+            }],
+            "next_cursor": "",
+        }
+
+    async def dirty_strategies(ref, cursor=None, limit=None):
+        native._call("get_join_approval_strategies", ref, (cursor, limit))
+        return {
+            "strategies": [{"strategy_id": "strategy-1", "remark": dirty, "is_enable": "on"}],
+            "next_cursor": "",
+        }
+
+    native.group_info = dirty_group_info
+    native.group_member = dirty_group_member
+    native.get_group_member_list = dirty_member_list
+    native.group_mutes = dirty_mutes
+    native.get_group_member_blacklist = dirty_blacklist
+    native.get_group_join_requests = dirty_join_requests
+    native.get_join_approval_strategies = dirty_strategies
+
+    group = await tools.call(item, "get_group")
+    member = await tools.call(item, "get_member", member_openid="member-1", refresh=True)
+    listed = await tools.call(item, "list_members")
+    found = await tools.call(item, "find_known_members", query="群名   ")
+    mutes = await tools.call(item, "list_mutes")
+    blacklist = await tools.call(item, "list_blacklist")
+    requests = await tools.call(item, "list_join_requests")
+    strategies = await tools.call(item, "list_join_strategies")
+
+    cleaned_values = [
+        group["group_name"],
+        member["username"],
+        listed["members"][0]["username"],
+        found["candidates"][0]["username"],
+        mutes["members"][0]["username"],
+        blacklist["users"][0]["username"],
+        requests["list"][0]["username"],
+        strategies["strategies"][0]["remark"],
+        list(store.data["known"].values())[0][0]["username"],
+    ]
+    for value in cleaned_values:
+        assert len(value) == MAX_TEXT_FIELD
+        assert value.startswith("群名   x")
+        assert all(ord(ch) >= 32 and ord(ch) != 127 and ch not in "\r\n\t" for ch in value)
+    assert mutes["members"][0]["mute_expire_at"] == "soon"
+    assert blacklist["users"][0]["banned_at"] == "yesterday"
+    assert requests["list"][0]["apply_source"] == "self_apply"
+    assert strategies["strategies"][0]["is_enable"] == "on"
+
+
+async def test_approve_presend_failure_and_cancel_restore_pending_flag():
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now)
+    flag = (await tools.call(item, "list_join_requests"))["list"][0]["flag"]
+
+    seen = {"n": 0}
+    original_member = native.group_member
+
+    async def demote_on_confirm(ref, group, user):
+        seen["n"] += 1
+        data = await original_member(ref, group, user)
+        if seen["n"] == 2:
+            data = dict(data)
+            data["member_role"] = "member"
+        return data
+
+    native.group_member = demote_on_confirm
+    with pytest.raises(GroupToolError, match="administrator"):
+        await tools.call(item, "approve_join_request", flag=flag, approve=True)
+    assert writes(native) == []
+    assert store.data["flags"][flag]["state"] == "pending"
+    assert "decision" not in store.data["flags"][flag]
+    assert tools._pending == {}
+
+    native.group_member = original_member
+    assert (await tools.call(item, "approve_join_request", flag=flag, approve=True))["state"] == "succeeded"
+    assert len(writes(native)) == 1
+
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now, message="msg-cancel-confirm")
+    flag = (await tools.call(item, "list_join_requests"))["list"][0]["flag"]
+    confirm_started = asyncio.Event()
+    confirm_release = asyncio.Event()
+    calls = {"n": 0}
+    orig_member = native.group_member
+
+    async def blocking_confirm(ref, group, user):
+        calls["n"] += 1
+        data = await orig_member(ref, group, user)
+        if calls["n"] == 2:
+            confirm_started.set()
+            await confirm_release.wait()
+        return data
+
+    native.group_member = blocking_confirm
+    task = asyncio.create_task(tools.call(item, "approve_join_request", flag=flag, approve=True))
+    await asyncio.wait_for(confirm_started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert writes(native) == []
+    assert store.data["flags"][flag]["state"] == "pending"
+    assert "decision" not in store.data["flags"][flag]
+    assert tools._pending == {}
+
+    native.group_member = orig_member
+    assert (await tools.call(item, "approve_join_request", flag=flag, approve=True))["state"] == "succeeded"
+    assert len(writes(native)) == 1
+
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now, message="msg-cancel-sent")
+    flag = (await tools.call(item, "list_join_requests"))["list"][0]["flag"]
+    sent_started = asyncio.Event()
+    sent_release = asyncio.Event()
+
+    async def slow_approve(ref, group, member, op, request_id, reason, blacklist, *, operation_id=None):
+        native._call("approve_group_join_request", ref, (group, member, op, request_id, reason, blacklist, operation_id))
+        sent_started.set()
+        await sent_release.wait()
+        return None
+
+    native.approve_group_join_request = slow_approve
+    task = asyncio.create_task(tools.call(item, "approve_join_request", flag=flag, approve=True))
+    await asyncio.wait_for(sent_started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert store.data["flags"][flag]["state"] == "unknown"
+    with pytest.raises(GroupToolError, match="unused flag"):
+        await tools.call(item, "approve_join_request", flag=flag, approve=True)
+    assert len(writes(native)) == 1
+
+
+async def test_finish_flag_save_failure_clears_pending_and_keeps_succeeded_result(caplog):
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now)
+    flag = (await tools.call(item, "list_join_requests"))["list"][0]["flag"]
+    original_save = store.save
+
+    async def fail_finish_save(document):
+        row = document.get("flags", {}).get(flag) if type(document) is dict else None
+        if type(row) is dict and row.get("state") == "consumed":
+            raise RuntimeError("disk owner_token secret-flag")
+        await original_save(document)
+
+    store.save = fail_finish_save
+    with caplog.at_level(logging.WARNING, logger="astrbot"):
+        result = await tools.call(item, "approve_join_request", flag=flag, approve=True)
+    assert result["state"] == "succeeded"
+    assert tools._pending == {}
+    assert store.data["flags"][flag]["state"] == "inflight"
+    assert any(
+        "Group join flag state could not be saved" in record.message
+        and "secret-flag" not in record.message
+        and "owner_token" not in record.message
+        for record in caplog.records
+    )
+
+    store.save = original_save
+    with pytest.raises(GroupToolError, match="unused flag"):
+        await tools.call(item, "approve_join_request", flag=flag, approve=False, reason="no")
+    assert len(writes(native)) == 1
+
+    tools, native, store, now = build(writes=True)
+    item, _reply = event(now, message="msg-finish-error-save")
+    flag = (await tools.call(item, "list_join_requests"))["list"][0]["flag"]
+    orig_save = store.save
+
+    async def fail_restore_save(document):
+        row = document.get("flags", {}).get(flag) if type(document) is dict else None
+        if type(row) is dict and row.get("state") == "pending" and "decision" not in row:
+            raise RuntimeError("disk owner_token")
+        await orig_save(document)
+
+    store.save = fail_restore_save
+    native.write_error = NativeError("not_sent", code="not_ready")
+    with pytest.raises(NativeError, match="not_ready"):
+        await tools.call(item, "approve_join_request", flag=flag, approve=True)
+    assert tools._pending == {}
+
+
+async def test_consumed_flags_recycle_only_when_expired_and_at_capacity():
+    def filled_flags(state, expires):
+        return {
+            f"old-{index}": {
+                "actor": "actor-1", "group": "g-1", "platform_id": "bot", "generation": "gen-1",
+                "member_openid": f"u-{index}", "join_request_id": f"req-{index}",
+                "expires": expires, "state": state,
+            }
+            for index in range(MAX_FLAGS)
+        }
+
+    tools, _native, store, now = build()
+    item, _reply = event(now)
+
+    store.data = {"operations": {}, "flags": filled_flags("unknown", now[0] - 10), "known": {}}
+    with pytest.raises(GroupToolError, match="capacity"):
+        await tools.call(item, "list_join_requests")
+
+    store.data = {"operations": {}, "flags": filled_flags("consumed", now[0] + 10), "known": {}}
+    with pytest.raises(GroupToolError, match="capacity"):
+        await tools.call(item, "list_join_requests")
+
+    store.data = {"operations": {}, "flags": filled_flags("consumed", now[0] - 10), "known": {}}
+    listed = await tools.call(item, "list_join_requests")
+    assert len(listed["list"]) == 1
+    new_flag = listed["list"][0]["flag"]
+    assert len(store.data["flags"]) == MAX_FLAGS
+    assert "old-0" not in store.data["flags"]
+    assert "old-1" in store.data["flags"] and new_flag in store.data["flags"]
