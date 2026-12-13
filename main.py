@@ -1,9 +1,11 @@
-"""Bind to the QQ V2 provider and register the v2menu command.
+"""Bind to the QQ V2 provider and register menu commands and group tools.
 
-This plugin does not import the provider package. Group tools and control pages stay unregistered.
+This plugin does not import the provider package. Group tools call qq-native.
+Control pages stay unregistered.
 """
 
 import asyncio
+import json
 import re
 import secrets
 from typing import Protocol
@@ -12,6 +14,9 @@ from astrbot.api.star import Context, ServiceRequirement, Star, requires_service
 
 from astrbot.api.event import MessageChain, filter
 from astrbot.api.message_components import Plain
+
+
+from group_tools import GroupToolError, GroupTools
 
 QQ_V2_PLATFORMS = ("qq_official_v2", "qq_official_v2_webhook")
 CHAT_SCENES = {
@@ -107,12 +112,14 @@ class ExtensionOwner(Protocol):
 @requires_services([
     ServiceRequirement("extension", PROVIDER, "qq-extension"),
     ServiceRequirement("events", PROVIDER, "qq-events"),
+    ServiceRequirement("native", PROVIDER, "qq-native"),
 ])
 class QQV2Extensions(Star):
     def __init__(self, context: Context):
         super().__init__(context)
         self._challenge = None
         self._token = None
+        self.group_tools = GroupTools(self)
 
     async def initialize(self):
         """Publish the binding acceptor and wait for the provider services."""
@@ -220,12 +227,142 @@ class QQV2Extensions(Star):
         if type(result) is not dict or result.get("sent") is not True:
             raise RuntimeError("QQ menu keyboard was not sent")
 
+    async def _group_tool(self, event, name, **args):
+        """Return one group tool result as bounded JSON."""
+        try:
+            result = await self.group_tools.call(event, name, **args)
+        except GroupToolError as exc:
+            result = {"error": {"code": exc.code, "message": exc.message}}
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+    @filter.llm_tool(name="qq_v2_get_group")
+    async def tool_get_group(self, event):
+        """读取当前 QQ 群。"""
+        return await self._group_tool(event, "get_group")
+
+    @filter.llm_tool(name="qq_v2_get_member")
+    async def tool_get_member(self, event, member_openid: str, refresh: bool = False):
+        """读取当前群里的一个成员。
+
+        Args:
+            member_openid(string): 成员 OpenID
+            refresh(boolean): 是否要求当场读取
+        """
+        return await self._group_tool(event, "get_member", member_openid=member_openid, refresh=refresh)
+
+    @filter.llm_tool(name="qq_v2_list_members")
+    async def tool_list_members(self, event, cursor: str = ""):
+        """读取当前群成员的一页。
+
+        Args:
+            cursor(string): 官方下一页游标
+        """
+        return await self._group_tool(event, "list_members", cursor=cursor)
+
+    @filter.llm_tool(name="qq_v2_find_known_members")
+    async def tool_find_known_members(self, event, query: str):
+        """在本插件已经读到的当前群成员里查找。
+
+        Args:
+            query(string): 昵称或 OpenID 片段
+        """
+        return await self._group_tool(event, "find_known_members", query=query)
+
+    @filter.llm_tool(name="qq_v2_list_mutes")
+    async def tool_list_mutes(self, event):
+        """读取当前群禁言。"""
+        return await self._group_tool(event, "list_mutes")
+
+    @filter.llm_tool(name="qq_v2_mute_members")
+    async def tool_mute_members(self, event, member_openids: list, duration_seconds: int):
+        """禁言当前群里最多 20 个成员，时长为 0 时解除。
+
+        Args:
+            member_openids(list[string]): 成员 OpenID
+            duration_seconds(number): 禁言秒数，0 到 2592000
+        """
+        return await self._group_tool(
+            event, "mute_members", member_openids=member_openids, duration_seconds=duration_seconds)
+
+    @filter.llm_tool(name="qq_v2_kick_members")
+    async def tool_kick_members(self, event, member_openids: list, blacklist: bool = False):
+        """移出当前群里最多 20 个成员。
+
+        Args:
+            member_openids(list[string]): 成员 OpenID
+            blacklist(boolean): 是否同时拉黑
+        """
+        return await self._group_tool(event, "kick_members", member_openids=member_openids, blacklist=blacklist)
+
+    @filter.llm_tool(name="qq_v2_list_blacklist")
+    async def tool_list_blacklist(self, event, cursor: str = "", limit: int = 20):
+        """读取当前群黑名单的一页。
+
+        Args:
+            cursor(string): 官方下一页游标
+            limit(number): 每页数量，1 到 20
+        """
+        return await self._group_tool(event, "list_blacklist", cursor=cursor, limit=limit)
+
+    @filter.llm_tool(name="qq_v2_change_blacklist")
+    async def tool_change_blacklist(self, event, op: str, member_openids: list):
+        """把当前群黑名单增加或移出最多 20 个成员。
+
+        Args:
+            op(string): add 或 del
+            member_openids(list[string]): 成员 OpenID
+        """
+        return await self._group_tool(event, "change_blacklist", op=op, member_openids=member_openids)
+
+    @filter.llm_tool(name="qq_v2_list_join_requests")
+    async def tool_list_join_requests(self, event, cursor: str = "", limit: int = 20):
+        """读取当前群入群申请，并签发本插件的 flag。
+
+        Args:
+            cursor(string): 官方下一页游标
+            limit(number): 每页数量，1 到 20
+        """
+        return await self._group_tool(event, "list_join_requests", cursor=cursor, limit=limit)
+
+    @filter.llm_tool(name="qq_v2_approve_join_request")
+    async def tool_approve_join_request(self, event, flag: str, approve: bool, reason: str = "", blacklist: bool = False):
+        """审批本插件签发的当前群入群 flag。
+
+        Args:
+            flag(string): list_join_requests 返回的 flag
+            approve(boolean): 同意或拒绝
+            reason(string): 拒绝原因
+            blacklist(boolean): 拒绝时加入黑名单
+        """
+        return await self._group_tool(
+            event, "approve_join_request", flag=flag, approve=approve, reason=reason, blacklist=blacklist)
+
+    @filter.llm_tool(name="qq_v2_list_join_strategies")
+    async def tool_list_join_strategies(self, event, cursor: str = "", limit: int = 20):
+        """读取机器人级入群策略。
+
+        Args:
+            cursor(string): 官方下一页游标
+            limit(number): 每页数量，1 到 20
+        """
+        return await self._group_tool(event, "list_join_strategies", cursor=cursor, limit=limit)
+
+    @filter.llm_tool(name="qq_v2_get_operation_status")
+    async def tool_get_operation_status(self, event, operation_id: str):
+        """查询当前操作者在当前群的写操作结果。
+
+        Args:
+            operation_id(string): 写操作 ID
+        """
+        return await self._group_tool(event, "get_operation_status", operation_id=operation_id)
+
     async def on_services_lost(self):
         """Drop the owner token when either provider service disappears."""
         self._challenge = None
         self._token = None
 
     async def terminate(self):
-        """Drop the owner token when this plugin unloads."""
+        """Drop the owner token and this plugin's group-tool state."""
         self._challenge = None
         self._token = None
+        await self.group_tools.close()
