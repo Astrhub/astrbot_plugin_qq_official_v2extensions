@@ -38,16 +38,14 @@
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | ---: | --- |
 | `chat.menu_enabled` | bool | `true` | 响应 `v2menu` 命令 |
-| `chat.markdown_allowed` | bool | `true` | 允许 Markdown 帮助；关闭后只发纯文本，键盘同时停用 |
-| `chat.keyboard_allowed` | bool | `true` | 允许 `v2menu kb` 发送消息键盘，需要 Markdown 和适配器开启回调按钮键盘 |
+| `chat.keyboard_allowed` | bool | `true` | 允许 `v2menu kb` 发送消息键盘，需要适配器启用“回调按钮键盘” |
 
 ### 群工具
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | ---: | --- |
-| `group_tools.enabled` | bool | `true` | 启用群工具总开关；关闭后保留已勾选项 |
 | `group_tools.query_tools` | list | 全部 9 项 | 启用的查询工具：群信息、成员资料、成员列表、搜索近期成员、禁言列表、群黑名单、入群申请、入群策略、操作结果 |
-| `group_tools.write_tools` | list | 空 | 启用的群管理操作：禁言成员、移出成员、修改黑名单、审批入群 |
+| `group_tools.write_tools` | list | 空 | 勾选后开放的群管理操作：禁言成员、移出成员、修改黑名单、审批入群；仅群主和管理员可用 |
 | `group_tools.member_profile_readers` | string | `group_admin` | 谁可以查看其他成员资料；可选 `group_admin`（仅群主和管理员）或 `everyone`（全体群成员） |
 
 ### 高级设置
@@ -72,14 +70,14 @@ v2menu kb
 
 菜单只对 `qq_official_v2`（WebSocket）和 `qq_official_v2_webhook`（Webhook）事件生效。群聊中需要按会话规则唤醒机器人，例如 @机器人或引用机器人已发送的消息。
 
-使用 `v2menu kb` 需要在适配器设置中开启“启用回调按钮键盘”，并保持回复格式允许 Markdown。
+使用 `v2menu kb` 需要在适配器设置中开启“启用回调按钮键盘”。
 
 ### 群工具
 
 群工具只在当前 QQ V2 群聊中执行，通过适配器的 `qq-native` 服务读取和操作 QQ；查询结果中的成员与群标识保持为字符串 OpenID。
 
 - 查询工具：查看群信息、当前成员资料、成员列表、近期成员搜索、禁言列表、群黑名单、入群申请、入群策略和操作结果。
-- 管理操作：禁言成员、移出成员、修改群黑名单和审批入群；需要先在适配器中开启“允许管理与撤回写操作”，并确认机器人拥有对应 QQ 权限。
+- 管理操作：禁言成员、移出成员、修改群黑名单和审批入群；仅在勾选后开放，并且需要机器人拥有对应 QQ 权限。
 - 群主和管理员可以使用群管理查询与写操作；入群策略查询仅限 AstrBot 管理员。
 - 审批入群前请先开启“入群申请”查询。移出成员和修改黑名单是两个独立操作。
 - 普通成员默认只能查询自己的成员资料；其他成员资料由 `group_tools.member_profile_readers` 控制。

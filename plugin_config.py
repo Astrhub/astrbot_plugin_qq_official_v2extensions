@@ -35,10 +35,8 @@ class ExtensionSettings:
         tools = _section(config, "group_tools")
         advanced = _section(config, "advanced")
         self.menu_enabled = _bool(chat, "menu_enabled", True)
-        self.markdown_allowed = _bool(chat, "markdown_allowed", True)
         self.keyboard_switch = _bool(chat, "keyboard_allowed", True)
-        self.keyboard_active = self.menu_enabled and self.markdown_allowed and self.keyboard_switch
-        self.tools_enabled = _bool(tools, "enabled", True)
+        self.keyboard_active = self.menu_enabled and self.keyboard_switch
         self.query_tools = _names(tools, "query_tools", QUERY_TOOLS, QUERY_TOOLS)
         self.write_tools = _names(tools, "write_tools", WRITE_TOOLS, ())
         self.profile_readers = _choice(tools, "member_profile_readers", PROFILE_READERS, "group_admin")
@@ -47,13 +45,9 @@ class ExtensionSettings:
         self.approval_ttl = _bounded(advanced, "approval_ttl_seconds", APPROVAL_TTL_DEFAULT, 30, 3600)
 
     def allows(self, name):
-        if not self.tools_enabled:
-            return False
         return name in self.query_tools or name in self.write_tools
 
     def public_names(self):
-        if not self.tools_enabled:
-            return set()
         return {f"qq_v2_{name}" for name in self.query_tools | self.write_tools}
 
 
