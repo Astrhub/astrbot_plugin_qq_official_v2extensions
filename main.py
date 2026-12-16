@@ -181,8 +181,8 @@ class QQV2Extensions(Star):
         query = menu_argument(event)
         event.stop_event()
         event.should_call_llm(False)
-        page = await self._menu_page(event, ref, scene, query, plain=not settings.markdown_allowed)
-        use_markdown = settings.markdown_allowed and page["markdown"]
+        page = await self._menu_page(event, ref, scene, query, plain=False)
+        use_markdown = page["markdown"]
         try:
             await event.send(MessageChain([Plain(page["text"])]).use_markdown(use_markdown))
         except Exception as exc:

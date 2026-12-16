@@ -40,9 +40,9 @@ def test_config_offers_all_group_tools_with_separate_write_permissions():
     assert data["group_tools"]["items"]["member_profile_readers"]["default"] == "group_admin"
     assert data["group_tools"]["items"]["member_profile_readers"]["options"] == ["group_admin", "everyone"]
     assert data["chat"]["items"]["menu_enabled"]["default"] is True
-    assert data["chat"]["items"]["markdown_allowed"]["default"] is True
+    assert "markdown_allowed" not in data["chat"]["items"]
     assert data["chat"]["items"]["keyboard_allowed"]["default"] is True
-    assert "Markdown" in data["chat"]["items"]["keyboard_allowed"]["hint"]
+    assert "enabled" not in data["group_tools"]["items"]
     for item in data["advanced"]["items"].values():
         assert item["type"] == "int"
         assert set(item["slider"]) == {"min", "max", "step"}
@@ -56,9 +56,7 @@ def test_config_offers_all_group_tools_with_separate_write_permissions():
 def test_defaults_and_bad_values_do_not_open_permissions():
     settings = ExtensionSettings(None)
     assert settings.menu_enabled is True
-    assert settings.markdown_allowed is True
     assert settings.keyboard_active is True
-    assert settings.tools_enabled is True
     assert settings.query_tools == frozenset(QUERY_TOOLS)
     assert settings.write_tools == frozenset()
     assert settings.profile_readers == "group_admin"
@@ -69,9 +67,8 @@ def test_defaults_and_bad_values_do_not_open_permissions():
     assert settings.allows("mute_members") is False
 
     broken = ExtensionSettings({
-        "chat": {"menu_enabled": "yes", "markdown_allowed": 1, "keyboard_allowed": True},
+        "chat": {"menu_enabled": "yes", "keyboard_allowed": True},
         "group_tools": {
-            "enabled": True,
             "query_tools": ["kick_members", "get_group", 1],
             "write_tools": ["mute_members", "bypass_admin"],
             "member_profile_readers": "all",
@@ -83,7 +80,6 @@ def test_defaults_and_bad_values_do_not_open_permissions():
         },
     })
     assert broken.menu_enabled is False
-    assert broken.markdown_allowed is False
     assert broken.keyboard_active is False
     assert broken.query_tools == frozenset({"get_group"})
     assert broken.write_tools == frozenset({"mute_members"})
@@ -95,13 +91,11 @@ def test_defaults_and_bad_values_do_not_open_permissions():
 
     closed = ExtensionSettings({"chat": [], "group_tools": [], "advanced": []})
     assert closed.menu_enabled is False
-    assert closed.tools_enabled is False
     assert closed.allows("get_group") is False
     assert closed.profile_readers == "group_admin"
     assert closed.approval_ttl == 300
 
     empty = ExtensionSettings({"group_tools": {"query_tools": [], "write_tools": []}})
-    assert empty.tools_enabled is True
     assert empty.allows("get_group") is False
     assert empty.allows("kick_members") is False
     assert empty.public_names() == set()
@@ -154,7 +148,7 @@ async def test_request_hook_removes_only_disabled_group_tools():
         req = request()
         await owner.hide_disabled_group_tools(item, req)
         assert [tool.name for tool in req.func_tool] == ["qq_v2_list_members"]
-    owner.config = {"group_tools": {"enabled": False}}
+    owner.config = {"group_tools": {"query_tools": [], "write_tools": []}}
     await owner.hide_disabled_group_tools(group, other)
     assert [tool.name for tool in other.func_tool] == ["qq_v2_list_members"]
 
@@ -250,19 +244,15 @@ async def test_closed_menu_and_keyboard_stop_the_wake_without_calling_the_servic
     await owner.keyboard_menu(keyboard)
     assert keyboard.stopped and not keyboard.call_llm and not service.keyboard_calls
 
-    owner.config = {"chat": {"keyboard_allowed": False, "markdown_allowed": True}}
+    owner.config = {"chat": {"keyboard_allowed": False}}
     keyboard = event(reply_ref={"platform_id": "p"}, text="v2menu kb")
     await owner.keyboard_menu(keyboard)
     assert keyboard.stopped is True and keyboard.call_llm is False and service.keyboard_calls == []
 
-    owner.config = {"chat": {"keyboard_allowed": True, "markdown_allowed": False}}
-    blocked = event(reply_ref={"platform_id": "p"}, text="v2menu kb home")
-    await owner.keyboard_menu(blocked)
-    assert blocked.stopped is True and blocked.call_llm is False and service.keyboard_calls == []
-
+    service.result = {"text": "**帮助**", "markdown": True}
     plain = event(ref={"platform_id": "p", "generation": "current"}, text="v2menu md system")
     await owner.text_menu(plain)
-    assert service.calls[0][2] == "md system" and service.calls[0][3]["plain"] is True
-    assert plain.sent[0].use_markdown_ is False
+    assert service.calls[0][2] == "md system" and "plain" not in service.calls[0][3]
+    assert plain.sent[0].use_markdown_ is True
     assert plain.stopped and not plain.call_llm
     assert not plain.sent[0].chain[0].text.startswith("键盘")
