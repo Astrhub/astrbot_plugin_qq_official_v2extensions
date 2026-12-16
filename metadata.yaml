@@ -4,7 +4,7 @@ short_desc: 可选的 QQ V2 菜单和群工具。
 desc: 提供 v2menu 聊天菜单、消息键盘和群管理工具，可在 AstrBot 插件配置中按需启用。
 version: v0.1.3
 author: Astrhub
-repo: https://github.com/piexian/astrbot_plugin_qq_official_v2extensions
+repo: https://github.com/Astrhub/astrbot_plugin_qq_official_v2extensions
 astrbot_version: ">=4.30.4"
 category: integrations
 tags:
