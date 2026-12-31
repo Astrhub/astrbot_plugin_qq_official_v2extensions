@@ -33,6 +33,7 @@ PUBLIC_NAMES = {
     "qq_v2_approve_join_request",
     "qq_v2_list_join_strategies",
     "qq_v2_get_operation_status",
+    "qq_v2_search_messages",
     "qq_v2_delete_message",
 }
 WRITES = {
@@ -146,6 +147,10 @@ class Native:
         self._call("recall_group_message", ref, (group, message_id, operation_id))
         return {"state": "succeeded", "owner_token": "secret"}
 
+    async def search_message_history(self, ref, group, query="", limit=20):
+        self._call("search_message_history", ref, (group, query, limit))
+        return getattr(self, "history_result", {"messages": [], "search_mode": "like", "search_pending": 0})
+
     async def set_group_member_blacklist(self, ref, group, op, members, *, operation_id=None):
         self._call("set_group_member_blacklist", ref, (group, op, members, operation_id))
         return {"state": "succeeded", "client": {"secret": True}}
@@ -256,7 +261,7 @@ def dumped(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def test_plugin_registers_native_and_fourteen_tools_without_provider_imports():
+def test_plugin_registers_native_and_fifteen_tools_without_provider_imports():
     requirements = {(item.field, item.service_id) for item in component_requirements(QQV2Extensions)}
     assert requirements == {
         ("extension", "qq-extension"),
@@ -346,6 +351,26 @@ async def test_reads_use_signed_group_and_drop_private_fields():
         native.read_error = NativeError("rejected", code="upstream")
         await tools.call(item, "get_group")
 
+async def test_search_messages_returns_real_message_ids():
+    tools, native, _store, now = build(role="admin")
+    item, _reply = event(now)
+    native.history_result = {
+        "messages": [{
+            "message_id": "message-old", "sender_openid": "actor-2", "sent_at": 1,
+            "text": "hi\n\x00ignored", "secret": "must-not-reach-model",
+        }],
+        "search_mode": "fts5",
+        "search_pending": 0,
+    }
+
+    result = await tools.call(item, "search_messages", query="hi", limit=10)
+
+    assert result["messages"][0]["message_id"] == "message-old"
+    assert result["messages"][0]["text"] == "hi ignored"
+    assert "secret" not in dumped(result)
+    assert [call[0] for call in native.calls] == ["group_member", "search_message_history"]
+
+
 async def test_delete_message_uses_group_admin_actor_gate_and_native_result():
     tools, native, store, now = build(role="admin", writes=True)
     item, signed = event(now)
@@ -360,6 +385,25 @@ async def test_delete_message_uses_group_admin_actor_gate_and_native_result():
     assert not any(call[0] == "bot_state" for call in native.calls)
     assert "owner_token" not in dumped(store.data) and "owner_token" not in signed
 
+
+async def test_delete_message_rechecks_group_admin_before_send():
+    tools, native, _store, now = build(role="admin", writes=True)
+    item, _reply = event(now)
+    original_require = tools._require_group_admin
+    checks = 0
+
+    async def revoke_on_final_check(native_, ref, scope, event_):
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            native.roles["actor-1"] = "member"
+        return await original_require(native_, ref, scope, event_)
+
+    tools._require_group_admin = revoke_on_final_check
+    with pytest.raises(GroupToolError, match="administrator"):
+        await tools.call(item, "delete_message", message_id="message-old")
+    assert checks == 2
+    assert not any(call[0] == "recall_group_message" for call in native.calls)
 
 async def test_delete_message_keeps_qq_permission_and_age_errors_without_precheck():
     tools, native, _store, now = build(role="admin", writes=True)

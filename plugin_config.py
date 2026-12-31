@@ -5,6 +5,7 @@ QUERY_TOOLS = (
     "get_member",
     "list_members",
     "find_known_members",
+    "search_messages",
     "list_mutes",
     "list_blacklist",
     "list_join_requests",
