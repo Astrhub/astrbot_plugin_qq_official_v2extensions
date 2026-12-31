@@ -7,6 +7,7 @@ writes go through the qq-native service and the signed reply ref.
 import asyncio
 import contextvars
 import hashlib
+import math
 import json
 import secrets
 import time
@@ -138,9 +139,11 @@ class GroupTools:
             await self._require_group_admin(native, ref, scope, event)
         if name == "search_messages":
             query = args.get("query", "")
+            if type(query) is not str:
+                raise GroupToolError("invalid_query", "Message search query must be a string.")
             limit = _limit(args.get("limit", 20))
             result = await native.search_message_history(ref, scope.group, query=query, limit=limit)
-            return _history(result)
+            return _history(result, limit)
         if name == "delete_message":
             message_id = _text_id(args["message_id"], "invalid_id")
             logical = {"message_id": message_id}
@@ -848,15 +851,18 @@ def _untrusted_text(value, limit=MAX_TEXT_FIELD):
     return cleaned[:limit]
 
 
-def _history(data):
+def _history(data, limit):
     if type(data) is not dict or type(data.get("messages")) is not list:
         raise GroupToolError("invalid_history_response", "QQ native service returned malformed message history.")
+    if len(data["messages"]) > limit:
+        raise GroupToolError("invalid_history_response", "QQ native service returned too many history messages.")
     messages = []
     for row in data["messages"]:
         if type(row) is not dict:
             raise GroupToolError("invalid_history_response", "QQ native service returned malformed message history.")
         sent_at = row.get("sent_at")
-        if type(sent_at) not in (int, float) or isinstance(sent_at, bool):
+        if (type(sent_at) not in (int, float) or isinstance(sent_at, bool)
+                or type(sent_at) is float and not math.isfinite(sent_at)):
             raise GroupToolError("invalid_history_response", "QQ native service returned malformed message history.")
         messages.append({
             "message_id": _text_id(row.get("message_id"), "invalid_history_response"),
@@ -865,7 +871,7 @@ def _history(data):
             "text": _untrusted_text(row.get("text")),
         })
     search_mode = data.get("search_mode")
-    if search_mode not in {"fts5", "like"}:
+    if type(search_mode) is not str or search_mode not in {"fts5", "like"}:
         search_mode = "unknown"
     pending = data.get("search_pending")
     if type(pending) is not int or isinstance(pending, bool) or pending < 0:
