@@ -332,6 +332,16 @@ class QQV2Extensions(Star):
         """
         return await self._group_tool(event, "change_blacklist", op=op, member_openids=member_openids)
 
+    @filter.llm_tool(name="qq_v2_search_messages")
+    async def tool_search_messages(self, event, query: str = "", limit: int = 20):
+        """查询当前群保留历史中的消息，返回可用于撤回的真实 QQ message_id。
+
+        Args:
+            query(string): 消息文本关键词；留空时返回最新保留消息。
+            limit(number): 返回数量，1 到 20。
+        """
+        return await self._group_tool(event, "search_messages", query=query, limit=limit)
+
     @filter.llm_tool(name="qq_v2_delete_message")
     async def tool_delete_message(self, event, message_id: str):
         """撤回当前 QQ 群中的指定消息；权限和时限由 QQ 官方接口判定。

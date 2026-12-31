@@ -29,7 +29,7 @@ TERMINAL = {"succeeded", "rejected", "partial", "unknown"}
 READ_TOOLS = {"get_group", "get_member", "list_members", "find_known_members"}
 GROUP_TOOLS = {
     "list_mutes", "mute_members", "kick_members", "list_blacklist", "change_blacklist",
-    "list_join_requests", "approve_join_request", "get_operation_status", "delete_message",
+    "list_join_requests", "approve_join_request", "get_operation_status", "delete_message", "search_messages",
 }
 ROBOT_TOOLS = {"list_join_strategies"}
 WRITE_TOOLS = {"mute_members", "kick_members", "change_blacklist", "approve_join_request", "delete_message"}
@@ -136,10 +136,15 @@ class GroupTools:
                 raise GroupToolError("host_admin_required", "Robot-wide strategies require an AstrBot administrator.")
         elif name in GROUP_TOOLS:
             await self._require_group_admin(native, ref, scope, event)
+        if name == "search_messages":
+            query = args.get("query", "")
+            limit = _limit(args.get("limit", 20))
+            return await native.search_message_history(ref, scope.group, query=query, limit=limit)
         if name == "delete_message":
             message_id = _text_id(args["message_id"], "invalid_id")
             logical = {"message_id": message_id}
             async def send(operation_id):
+                await self._require_group_admin(native, ref, scope, event)
                 return await native.recall_group_message(
                     ref, scope.group, message_id, operation_id=operation_id)
             return await self._write(scope, name, logical, send)
@@ -762,6 +767,7 @@ def _reject_unknown(name, args):
         "list_join_requests": {"cursor", "limit"},
         "approve_join_request": {"flag", "approve", "reason", "blacklist"},
         "list_join_strategies": {"cursor", "limit"},
+        "search_messages": {"query", "limit"},
         "get_operation_status": {"operation_id"},
         "delete_message": {"message_id"},
     }[name]
