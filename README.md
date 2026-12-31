@@ -45,8 +45,8 @@
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | ---: | --- |
 | `group_tools.query_tools` | list | 全部 9 项 | 启用的查询工具：群信息、成员资料、成员列表、搜索近期成员、禁言列表、群黑名单、入群申请、入群策略、操作结果 |
-| `group_tools.write_tools` | list | 空 | 勾选后开放的群管理操作：禁言成员、移出成员、修改黑名单、审批入群；仅群主和管理员可用 |
-| `group_tools.member_profile_readers` | string | `group_admin` | 谁可以查看其他成员资料；可选 `group_admin`（仅群主和管理员）或 `everyone`（全体群成员） |
+| `group_tools.write_tools` | list | 空 | 勾选后开放的群管理操作：禁言成员、移出成员、修改黑名单、审批入群；QQ 群主、群管理员或当前会话中的 AstrBot 管理员可用 |
+| `group_tools.member_profile_readers` | string | `group_admin` | 谁可以查看其他成员资料；可选 `group_admin`（群管理者，含当前会话中的 AstrBot 管理员）或 `everyone`（全体群成员） |
 
 ### 高级设置
 
@@ -78,7 +78,7 @@ v2menu kb
 
 - 查询工具：查看群信息、当前成员资料、成员列表、近期成员搜索、禁言列表、群黑名单、入群申请、入群策略和操作结果。
 - 管理操作：禁言成员、移出成员、修改群黑名单和审批入群；仅在勾选后开放，并且需要机器人拥有对应 QQ 权限。
-- 群主和管理员可以使用群管理查询与写操作；入群策略查询仅限 AstrBot 管理员。
+- QQ 群主、群管理员或当前会话中的 AstrBot 管理员可以使用群管理查询与写操作；入群策略查询仅限当前会话中的 AstrBot 管理员。
 - 审批入群前请先开启“入群申请”查询。移出成员和修改黑名单是两个独立操作。
 - 普通成员默认只能查询自己的成员资料；其他成员资料由 `group_tools.member_profile_readers` 控制。
 
