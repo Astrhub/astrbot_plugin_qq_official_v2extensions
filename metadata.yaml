@@ -2,7 +2,7 @@ name: astrbot_plugin_qq_official_v2extensions
 display_name: QQ 官方 V2 扩展
 short_desc: 可选的 QQ V2 菜单和群工具。
 desc: 提供 v2menu 聊天菜单、消息键盘和群管理工具，可在 AstrBot 插件配置中按需启用。
-version: v0.1.3
+version: v0.2.0
 author: Astrhub
 repo: https://github.com/Astrhub/astrbot_plugin_qq_official_v2extensions
 astrbot_version: ">=4.30.4"
@@ -11,4 +11,4 @@ tags:
   - qq
   - qq_official
 dependencies:
-  astrhub/astrbot_plugin_qq_official_v2adapter: ">=1.1.0,<2"
+  astrhub/astrbot_plugin_qq_official_v2adapter: ">=1.3.1,<2"
