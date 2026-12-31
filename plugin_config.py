@@ -16,6 +16,7 @@ WRITE_TOOLS = (
     "kick_members",
     "change_blacklist",
     "approve_join_request",
+    "delete_message",
 )
 PROFILE_READERS = ("group_admin", "everyone")
 KEYBOARD_TIMEOUT_DEFAULT = 30

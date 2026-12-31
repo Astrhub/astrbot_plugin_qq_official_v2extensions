@@ -72,15 +72,17 @@
           "mute_members",
           "kick_members",
           "change_blacklist",
-          "approve_join_request"
+          "approve_join_request",
+          "delete_message"
         ],
         "labels": [
           "禁言成员",
           "移出成员",
           "修改黑名单",
-          "审批入群"
+          "审批入群",
+          "撤回群消息"
         ],
-        "hint": "QQ 群主、群管理员或当前会话中的 AstrBot 管理员可执行。请先在适配器中开启“允许管理与撤回写操作”。",
+        "hint": "QQ 群主、群管理员或当前会话中的 AstrBot 管理员可执行。撤回权限和消息时限由 QQ 官方接口判定；请先在适配器中开启“允许管理与撤回写操作”。",
         "obvious_hint": true
       },
       "member_profile_readers": {
