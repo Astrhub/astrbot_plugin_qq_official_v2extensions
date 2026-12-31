@@ -29,10 +29,10 @@ TERMINAL = {"succeeded", "rejected", "partial", "unknown"}
 READ_TOOLS = {"get_group", "get_member", "list_members", "find_known_members"}
 GROUP_TOOLS = {
     "list_mutes", "mute_members", "kick_members", "list_blacklist", "change_blacklist",
-    "list_join_requests", "approve_join_request", "get_operation_status",
+    "list_join_requests", "approve_join_request", "get_operation_status", "delete_message",
 }
 ROBOT_TOOLS = {"list_join_strategies"}
-WRITE_TOOLS = {"mute_members", "kick_members", "change_blacklist", "approve_join_request"}
+WRITE_TOOLS = {"mute_members", "kick_members", "change_blacklist", "approve_join_request", "delete_message"}
 TOOL_NAMES = READ_TOOLS | GROUP_TOOLS | ROBOT_TOOLS
 DETAIL_LISTS = ("removed", "failed", "succeeded", "blacklist_failed", "blacklist_succeeded", "user_ids")
 
@@ -87,7 +87,7 @@ class KvStore:
 
 
 class GroupTools:
-    """Run the 13 group tools for one extension load."""
+    """Run the group tools and message deletion for one extension load."""
 
     def __init__(self, star, *, store=None, clock=None):
         self._star = star
@@ -136,6 +136,13 @@ class GroupTools:
                 raise GroupToolError("host_admin_required", "Robot-wide strategies require an AstrBot administrator.")
         elif name in GROUP_TOOLS:
             await self._require_group_admin(native, ref, scope, event)
+        if name == "delete_message":
+            message_id = _text_id(args["message_id"], "invalid_id")
+            logical = {"message_id": message_id}
+            async def send(operation_id):
+                return await native.recall_group_message(
+                    ref, scope.group, message_id, operation_id=operation_id)
+            return await self._write(scope, name, logical, send)
         if name == "get_group":
             return _group(await native.group_info(ref, scope.group), scope.group)
         if name == "get_member":
@@ -756,6 +763,7 @@ def _reject_unknown(name, args):
         "approve_join_request": {"flag", "approve", "reason", "blacklist"},
         "list_join_strategies": {"cursor", "limit"},
         "get_operation_status": {"operation_id"},
+        "delete_message": {"message_id"},
     }[name]
     if set(args) - allowed:
         raise GroupToolError("invalid_params", "Unsupported group tool arguments.")
@@ -767,6 +775,7 @@ def _reject_unknown(name, args):
         "change_blacklist": {"op", "member_openids"},
         "approve_join_request": {"flag", "approve"},
         "get_operation_status": {"operation_id"},
+        "delete_message": {"message_id"},
     }.get(name, set())
     if required - set(args):
         raise GroupToolError("invalid_params", "A required group tool argument is missing.")

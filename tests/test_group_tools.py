@@ -33,12 +33,14 @@ PUBLIC_NAMES = {
     "qq_v2_approve_join_request",
     "qq_v2_list_join_strategies",
     "qq_v2_get_operation_status",
+    "qq_v2_delete_message",
 }
 WRITES = {
     "set_group_restrict_chat_setting",
     "group_kick",
     "set_group_member_blacklist",
     "approve_group_join_request",
+    "recall_group_message",
 }
 ROOT = Path(__file__).parents[1]
 
@@ -140,6 +142,10 @@ class Native:
         self._call("group_kick", ref, (group, users, blacklist, operation_id))
         return {"state": "succeeded", "removed": list(users), "owner_token": "secret"}
 
+    async def recall_group_message(self, ref, group, message_id, operation_id=None):
+        self._call("recall_group_message", ref, (group, message_id, operation_id))
+        return {"state": "succeeded", "owner_token": "secret"}
+
     async def set_group_member_blacklist(self, ref, group, op, members, *, operation_id=None):
         self._call("set_group_member_blacklist", ref, (group, op, members, operation_id))
         return {"state": "succeeded", "client": {"secret": True}}
@@ -214,7 +220,7 @@ def build(role="admin", *, writes=False, profiles="group_admin", cache_seconds=N
         group_tools = {"member_profile_readers": profiles}
         if writes:
             group_tools["write_tools"] = [
-                "mute_members", "kick_members", "change_blacklist", "approve_join_request",
+                "mute_members", "kick_members", "change_blacklist", "approve_join_request", "delete_message",
             ]
         advanced = {}
         if cache_seconds is not None:
@@ -250,7 +256,7 @@ def dumped(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def test_plugin_registers_native_and_thirteen_tools_without_provider_imports():
+def test_plugin_registers_native_and_fourteen_tools_without_provider_imports():
     requirements = {(item.field, item.service_id) for item in component_requirements(QQV2Extensions)}
     assert requirements == {
         ("extension", "qq-extension"),
@@ -340,6 +346,34 @@ async def test_reads_use_signed_group_and_drop_private_fields():
         native.read_error = NativeError("rejected", code="upstream")
         await tools.call(item, "get_group")
 
+async def test_delete_message_uses_group_admin_actor_gate_and_native_result():
+    tools, native, store, now = build(role="admin", writes=True)
+    item, signed = event(now)
+
+    result = await tools.call(item, "delete_message", message_id="message-old")
+
+    assert result["state"] == "succeeded"
+    delete_calls = [call for call in native.calls if call[0] == "recall_group_message"]
+    assert len(delete_calls) == 1
+    assert delete_calls[0][2][0:2] == ("g-1", "message-old")
+    assert delete_calls[0][2][2] == result["operation_id"]
+    assert not any(call[0] == "bot_state" for call in native.calls)
+    assert "owner_token" not in dumped(store.data) and "owner_token" not in signed
+
+
+async def test_delete_message_keeps_qq_permission_and_age_errors_without_precheck():
+    tools, native, _store, now = build(role="admin", writes=True)
+    item, _reply = event(now)
+    native.write_error = NativeError("rejected", code="no_permission", business_code=40064004)
+
+    result = await tools.call(item, "delete_message", message_id="message-old")
+
+    assert result["state"] == "rejected"
+    assert result["error"]["business_code"] == 40064004
+    native.write_error = NativeError("rejected", code="should-not-run")
+    assert await tools.call(item, "delete_message", message_id="message-old") == result
+    assert len([call for call in native.calls if call[0] == "recall_group_message"]) == 1
+
 
 async def test_group_management_refuses_without_a_verified_owner_or_admin():
     tools, native, _store, now = build(role="member", writes=True)
@@ -348,6 +382,8 @@ async def test_group_management_refuses_without_a_verified_owner_or_admin():
         await tools.call(item, "mute_members", member_openids=["member-1"], duration_seconds=60)
     with pytest.raises(GroupToolError, match="administrator"):
         await tools.call(item, "list_mutes")
+    with pytest.raises(GroupToolError, match="administrator"):
+        await tools.call(item, "delete_message", message_id="message-old")
     native.role_error = NativeError("rejected", code="lookup_failed")
     with pytest.raises(GroupToolError, match="could not be verified"):
         await tools.call(item, "kick_members", member_openids=["member-1"])
