@@ -355,7 +355,10 @@ async def test_search_messages_returns_real_message_ids():
     tools, native, _store, now = build(role="admin")
     item, _reply = event(now)
     native.history_result = {
-        "messages": [{"message_id": "message-old", "sender_openid": "actor-2", "sent_at": 1, "text": "hi"}],
+        "messages": [{
+            "message_id": "message-old", "sender_openid": "actor-2", "sent_at": 1,
+            "text": "hi\n\x00ignored", "secret": "must-not-reach-model",
+        }],
         "search_mode": "fts5",
         "search_pending": 0,
     }
@@ -363,6 +366,8 @@ async def test_search_messages_returns_real_message_ids():
     result = await tools.call(item, "search_messages", query="hi", limit=10)
 
     assert result["messages"][0]["message_id"] == "message-old"
+    assert result["messages"][0]["text"] == "hi ignored"
+    assert "secret" not in dumped(result)
     assert [call[0] for call in native.calls] == ["group_member", "search_message_history"]
 
 
@@ -395,9 +400,8 @@ async def test_delete_message_rechecks_group_admin_before_send():
         return await original_require(native_, ref, scope, event_)
 
     tools._require_group_admin = revoke_on_final_check
-    result = await tools.call(item, "delete_message", message_id="message-old")
-    assert result["state"] == "unknown"
-    assert result["error"]["code"] == "group_admin_required"
+    with pytest.raises(GroupToolError, match="administrator"):
+        await tools.call(item, "delete_message", message_id="message-old")
     assert checks == 2
     assert not any(call[0] == "recall_group_message" for call in native.calls)
 

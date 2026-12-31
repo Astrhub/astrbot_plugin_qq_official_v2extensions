@@ -139,15 +139,17 @@ class GroupTools:
         if name == "search_messages":
             query = args.get("query", "")
             limit = _limit(args.get("limit", 20))
-            return await native.search_message_history(ref, scope.group, query=query, limit=limit)
+            result = await native.search_message_history(ref, scope.group, query=query, limit=limit)
+            return _history(result)
         if name == "delete_message":
             message_id = _text_id(args["message_id"], "invalid_id")
             logical = {"message_id": message_id}
-            async def send(operation_id):
+            async def confirm():
                 await self._require_group_admin(native, ref, scope, event)
+            async def send(operation_id):
                 return await native.recall_group_message(
                     ref, scope.group, message_id, operation_id=operation_id)
-            return await self._write(scope, name, logical, send)
+            return await self._write(scope, name, logical, send, confirm=confirm)
         if name == "get_group":
             return _group(await native.group_info(ref, scope.group), scope.group)
         if name == "get_member":
@@ -844,6 +846,31 @@ def _untrusted_text(value, limit=MAX_TEXT_FIELD):
         if ch in "\r\n\t" or (ord(ch) >= 32 and ord(ch) != 127)
     )
     return cleaned[:limit]
+
+
+def _history(data):
+    if type(data) is not dict or type(data.get("messages")) is not list:
+        raise GroupToolError("invalid_history_response", "QQ native service returned malformed message history.")
+    messages = []
+    for row in data["messages"]:
+        if type(row) is not dict:
+            raise GroupToolError("invalid_history_response", "QQ native service returned malformed message history.")
+        sent_at = row.get("sent_at")
+        if type(sent_at) not in (int, float) or isinstance(sent_at, bool):
+            raise GroupToolError("invalid_history_response", "QQ native service returned malformed message history.")
+        messages.append({
+            "message_id": _text_id(row.get("message_id"), "invalid_history_response"),
+            "sender_openid": _text_id(row.get("sender_openid"), "invalid_history_response"),
+            "sent_at": sent_at,
+            "text": _untrusted_text(row.get("text")),
+        })
+    search_mode = data.get("search_mode")
+    if search_mode not in {"fts5", "like"}:
+        search_mode = "unknown"
+    pending = data.get("search_pending")
+    if type(pending) is not int or isinstance(pending, bool) or pending < 0:
+        pending = 0
+    return {"messages": messages, "search_mode": search_mode, "search_pending": pending}
 
 
 def _group(data, group):
