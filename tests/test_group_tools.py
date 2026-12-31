@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 
+import contextvars
 import pytest
 from astrbot.core.provider.register import llm_tools
 from astrbot.core.star.service_contract import component_requirements
@@ -166,6 +167,7 @@ class ToolEvent:
         self.message_obj = SimpleNamespace(
             raw_message=self.raw_data, group_id=claims["route"][1], message_id=claims["message_id"],
         )
+        self.unified_msg_origin = f"{self.platform_id}:GroupMessage:{self.message_obj.group_id}"
 
     def get_platform_name(self):
         return self.platform
@@ -203,7 +205,7 @@ def reply(now, group="g-1", actor="actor-1", generation="gen-1", platform="bot",
 
 
 def build(role="admin", *, writes=False, profiles="group_admin", cache_seconds=None,
-          approval_ttl=None, config=None):
+          approval_ttl=None, config=None, session_config=None):
     now = [1_700_000_000]
     native = Native()
     native.roles["actor-1"] = role
@@ -220,7 +222,12 @@ def build(role="admin", *, writes=False, profiles="group_admin", cache_seconds=N
         if approval_ttl is not None:
             advanced["approval_ttl_seconds"] = approval_ttl
         config = {"group_tools": group_tools, "advanced": advanced}
-    star = SimpleNamespace(_token="token", native=native, config=config)
+    if session_config is None:
+        session_config = {"admins_id": []}
+    star = SimpleNamespace(
+        _token="token", native=native, config=config,
+        context=SimpleNamespace(get_config=lambda umo=None: session_config),
+    )
     tools = GroupTools(star, store=store, clock=lambda: now[0])
     return tools, native, store, now
 
@@ -349,6 +356,41 @@ async def test_group_management_refuses_without_a_verified_owner_or_admin():
     assert writes(native) == []
     assert "owner_token" not in signed
 
+
+async def test_current_session_host_admin_can_manage_as_ordinary_group_member():
+    tools, native, _store, now = build(role="member", writes=True)
+    item, _reply = event(now, admin=True)
+    config_calls = []
+    tools._star.context = SimpleNamespace(
+        get_config=lambda umo: config_calls.append({"umo": umo}) or {"admins_id": ["actor-1"]})
+
+    member = await tools.call(item, "get_member", member_openid="member-1")
+    result = await tools.call(item, "kick_members", member_openids=["member-1"])
+
+    assert member["member_openid"] == "member-1"
+    assert result["state"] == "succeeded"
+    assert not any(call[0] == "group_member" and call[2][1] == "actor-1" for call in native.calls)
+    assert config_calls and all(call == {"umo": item.unified_msg_origin} for call in config_calls)
+
+
+async def test_confirmation_rechecks_live_session_admin_after_revocation():
+    tools, native, _store, now = build(role="member", writes=True)
+    live_config = {"admins_id": ["actor-1"]}
+    snapshot = contextvars.ContextVar("message_config", default=None)
+    snapshot.set({"admins_id": ["actor-1"]})
+    tools._star.context = SimpleNamespace(
+        get_config=lambda umo: snapshot.get() or live_config)
+    item, _reply = event(now, admin=True)
+
+    async def revoke_during_prepare(ref, group):
+        live_config["admins_id"] = []
+        return {"members": [], "global_rule": {"mode": "none"}}
+
+    native.group_mutes = revoke_during_prepare
+    with pytest.raises(GroupToolError, match="administrator"):
+        await tools.call(item, "mute_members", member_openids=["member-1"], duration_seconds=60)
+
+    assert writes(native) == []
 
 @pytest.mark.parametrize("role", ["owner", "admin"])
 async def test_writes_are_bound_to_operation_id_and_do_not_replay(role):
@@ -580,11 +622,10 @@ async def test_join_strategies_require_host_admin_and_bounds_reject_writes():
     with pytest.raises(GroupToolError, match="AstrBot administrator"):
         await tools.call(item, "list_join_strategies")
     assert native.calls == []
-    item.admin = True
+    tools._star.context = SimpleNamespace(get_config=lambda umo=None: {"admins_id": ["actor-1"]})
     page = await tools.call(item, "list_join_strategies", cursor="", limit=20)
     assert page == {"strategies": [{"strategy_id": "strategy-1", "remark": "备注", "is_enable": "on"}], "next_cursor": ""}
     assert [call[0] for call in native.calls] == ["get_join_approval_strategies"]
-    item.admin = False
     for args in (
         {"member_openids": [], "duration_seconds": 1},
         {"member_openids": [f"m{i}" for i in range(21)], "duration_seconds": 1},
@@ -935,7 +976,7 @@ async def test_operation_retention_and_join_decision_races():
 
 
 async def test_untrusted_qq_text_fields_strip_control_chars_and_bound_length():
-    tools, native, store, now = build()
+    tools, native, store, now = build(session_config={"admins_id": ["actor-1"]})
     item, _reply = event(now, admin=True)
     dirty = "群名\r\n\t\x00\x7f" + ("x" * 300)
 
