@@ -131,10 +131,10 @@ class GroupTools:
         ref = scope.ref(token)
         _reject_unknown(name, args)
         if name in ROBOT_TOOLS:
-            if not callable(getattr(event, "is_admin", None)) or event.is_admin() is not True:
+            if not self._is_host_admin(event, scope):
                 raise GroupToolError("host_admin_required", "Robot-wide strategies require an AstrBot administrator.")
         elif name in GROUP_TOOLS:
-            await self._require_group_admin(native, ref, scope)
+            await self._require_group_admin(native, ref, scope, event)
         if name == "get_group":
             return _group(await native.group_info(ref, scope.group), scope.group)
         if name == "get_member":
@@ -143,17 +143,17 @@ class GroupTools:
             if type(refresh) is not bool:
                 raise GroupToolError("invalid_refresh", "refresh must be boolean.")
             if user != scope.actor:
-                await self._require_member_profile(native, ref, scope)
+                await self._require_member_profile(native, ref, scope, event)
             return await self._cached_member(native, ref, scope, user, refresh)
         if name == "list_members":
-            await self._require_member_profile(native, ref, scope)
+            await self._require_member_profile(native, ref, scope, event)
             cursor = _cursor(args.get("cursor", ""))
             page = await native.get_group_member_list(ref, scope.group, cursor)
             members, nxt = _member_page(page, cursor)
             await self._keep_known(scope, members)
             return {"members": members, "next_cursor": nxt, "pagination_done": nxt == ""}
         if name == "find_known_members":
-            await self._require_member_profile(native, ref, scope)
+            await self._require_member_profile(native, ref, scope, event)
             await native.capabilities(ref)
             return await self._find_known(scope, args["query"])
         if name == "list_mutes":
@@ -180,7 +180,7 @@ class GroupTools:
         if name == "get_operation_status":
             return await self._status(scope, _text_id(args["operation_id"], "invalid_id"))
         async def confirm():
-            await self._require_group_admin(native, ref, scope)
+            await self._require_group_admin(native, ref, scope, event)
 
         if name == "mute_members":
             users = _members(args["member_openids"])
@@ -223,10 +223,23 @@ class GroupTools:
                     ref, scope.group, action, members, operation_id=operation_id)
 
             return await self._write(scope, name, logical, send, confirm=confirm)
-        return await self._approve(native, ref, scope, args)
+        return await self._approve(native, ref, scope, args, event)
 
-    async def _require_group_admin(self, native, ref, scope):
+    def _is_host_admin(self, event, scope):
+        """Read the AstrBot administrator list from the current session configuration."""
+        context = getattr(self._star, "context", None)
+        get_config = getattr(context, "get_config", None)
+        origin = getattr(event, "unified_msg_origin", None)
+        if not callable(get_config) or type(origin) is not str or not origin:
+            return False
+        config = get_config(umo=origin)
+        admins = config.get("admins_id", []) if callable(getattr(config, "get", None)) else []
+        return type(admins) is list and any(type(admin) is str and admin == scope.actor for admin in admins)
+
+    async def _require_group_admin(self, native, ref, scope, event):
         """Read the signed actor's current role. A failed read sends no write."""
+        if self._is_host_admin(event, scope):
+            return
         try:
             payload = await native.group_member(ref, scope.group, scope.actor)
         except GroupToolError:
@@ -240,14 +253,14 @@ class GroupTools:
         if member["member_role"] not in {"owner", "admin"}:
             raise GroupToolError(
                 "group_admin_required",
-                "Only a current group owner or administrator may manage this group.",
+                "Only a current group owner, group administrator, or AstrBot administrator may manage this group.",
             )
 
-    async def _require_member_profile(self, native, ref, scope):
+    async def _require_member_profile(self, native, ref, scope, event):
         """Keep other members' profiles with group managers unless config says everyone."""
         if settings_of(self._star).profile_readers == "everyone":
             return
-        await self._require_group_admin(native, ref, scope)
+        await self._require_group_admin(native, ref, scope, event)
 
     async def _cached_member(self, native, ref, scope, user, refresh):
         """Return a fresh member, or a get_member cache hit that is still inside the configured TTL."""
@@ -393,7 +406,7 @@ class GroupTools:
             await self._store.save(document)
         return listed
 
-    async def _approve(self, native, ref, scope, args):
+    async def _approve(self, native, ref, scope, args, event):
         flag = _text_id(args["flag"], "request_flag_invalid")
         approve = args["approve"]
         reason = args.get("reason", "")
@@ -412,7 +425,7 @@ class GroupTools:
         add_blacklist = None if approve else blacklist
 
         async def confirm():
-            await self._require_group_admin(native, ref, scope)
+            await self._require_group_admin(native, ref, scope, event)
 
         dispatched = False
 
