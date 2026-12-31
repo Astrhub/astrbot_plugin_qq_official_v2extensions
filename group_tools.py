@@ -5,6 +5,7 @@ writes go through the qq-native service and the signed reply ref.
 """
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import secrets
@@ -226,16 +227,15 @@ class GroupTools:
         return await self._approve(native, ref, scope, args, event)
 
     def _is_host_admin(self, event, scope):
-        """Read the AstrBot administrator list from the current session configuration."""
+        """Read the current UMO configuration outside the active message snapshot."""
         context = getattr(self._star, "context", None)
         get_config = getattr(context, "get_config", None)
         origin = getattr(event, "unified_msg_origin", None)
         if not callable(get_config) or type(origin) is not str or not origin:
             return False
-        config = get_config(umo=origin)
+        config = contextvars.Context().run(get_config, origin)
         admins = config.get("admins_id", []) if callable(getattr(config, "get", None)) else []
         return type(admins) is list and any(type(admin) is str and admin == scope.actor for admin in admins)
-
     async def _require_group_admin(self, native, ref, scope, event):
         """Read the signed actor's current role. A failed read sends no write."""
         if self._is_host_admin(event, scope):

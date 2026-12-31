@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 
+import contextvars
 import pytest
 from astrbot.core.provider.register import llm_tools
 from astrbot.core.star.service_contract import component_requirements
@@ -361,7 +362,7 @@ async def test_current_session_host_admin_can_manage_as_ordinary_group_member():
     item, _reply = event(now, admin=True)
     config_calls = []
     tools._star.context = SimpleNamespace(
-        get_config=lambda **kwargs: config_calls.append(kwargs) or {"admins_id": ["actor-1"]})
+        get_config=lambda umo: config_calls.append({"umo": umo}) or {"admins_id": ["actor-1"]})
 
     member = await tools.call(item, "get_member", member_openid="member-1")
     result = await tools.call(item, "kick_members", member_openids=["member-1"])
@@ -371,6 +372,25 @@ async def test_current_session_host_admin_can_manage_as_ordinary_group_member():
     assert not any(call[0] == "group_member" and call[2][1] == "actor-1" for call in native.calls)
     assert config_calls and all(call == {"umo": item.unified_msg_origin} for call in config_calls)
 
+
+async def test_confirmation_rechecks_live_session_admin_after_revocation():
+    tools, native, _store, now = build(role="member", writes=True)
+    live_config = {"admins_id": ["actor-1"]}
+    snapshot = contextvars.ContextVar("message_config", default=None)
+    snapshot.set({"admins_id": ["actor-1"]})
+    tools._star.context = SimpleNamespace(
+        get_config=lambda umo: snapshot.get() or live_config)
+    item, _reply = event(now, admin=True)
+
+    async def revoke_during_prepare(ref, group):
+        live_config["admins_id"] = []
+        return {"members": [], "global_rule": {"mode": "none"}}
+
+    native.group_mutes = revoke_during_prepare
+    with pytest.raises(GroupToolError, match="administrator"):
+        await tools.call(item, "mute_members", member_openids=["member-1"], duration_seconds=60)
+
+    assert writes(native) == []
 
 @pytest.mark.parametrize("role", ["owner", "admin"])
 async def test_writes_are_bound_to_operation_id_and_do_not_replay(role):
